@@ -1,0 +1,9 @@
+eyepy
+matplotlib
+numpy
+pillow
+scikit-image
+scikit-learn
+scipy
+torch
+torchvision

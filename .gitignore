@@ -1,0 +1,20 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+
+# Local datasets and annotations
+Fundus_IR_dataset_lateral/
+OCT_Dataset_axial/
+
+# Trained weights, checkpoints, and generated training outputs
+checkpoints/
+models/
+*.pth
+*.pt
+*.ckpt
+
+# Local environments and notebooks
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
