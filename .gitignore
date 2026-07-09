@@ -3,11 +3,16 @@ __pycache__/
 *.py[cod]
 
 # Local datasets and annotations
+Archive/
+Dataset/
 Fundus_IR_dataset_lateral/
 OCT_Dataset_axial/
+Annotations/
+Done/
 
 # Trained weights, checkpoints, and generated training outputs
 checkpoints/
+checkpoints_artery_vein/
 models/
 *.pth
 *.pt

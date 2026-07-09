@@ -5,15 +5,19 @@ Usage:
     python test_unet.py [--ckpt checkpoints/best_model.pth] [--tta] [--threshold 0.5]
 
 Outputs:
-    OCT_Dataset_axial/Test/predictions/<filename>_pred.png   (binary mask)
-    OCT_Dataset_axial/Test/predictions/<filename>_overlay.png (image + overlay)
-    OCT_Dataset_axial/Test/predictions/metrics.json          (if ground truth masks exist)
+    OCT_Dataset_axial/Test/predictions/<filename>_pred_label.png   (0=background, 1=artery, 2=vein, 3=unknown)
+    OCT_Dataset_axial/Test/predictions/<filename>_artery.png       (binary artery mask)
+    OCT_Dataset_axial/Test/predictions/<filename>_vein.png         (binary vein mask)
+    OCT_Dataset_axial/Test/predictions/<filename>_unknown.png      (binary unknown-vessel mask)
+    OCT_Dataset_axial/Test/predictions/<filename>_overlay.png      (image + colored overlay)
+    OCT_Dataset_axial/Test/predictions/metrics.json                (if ground truth label masks exist)
 """
 
 import os
 import sys
 import json
 import argparse
+import math
 
 import numpy as np
 import torch
@@ -27,7 +31,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEST_IMG_DIR = os.path.join(BASE_DIR, 'OCT_Dataset_axial', 'Test')
 TEST_MASK_DIR = os.path.join(BASE_DIR, 'OCT_Dataset_axial', 'Test', 'masks')   # optional GT
 PRED_DIR = os.path.join(BASE_DIR, 'OCT_Dataset_axial', 'Test', 'predictions')
-CKPT_DIR = os.path.join(BASE_DIR, 'checkpoints')
+CKPT_DIR = os.path.join(BASE_DIR, 'checkpoints_artery_vein')
 os.makedirs(PRED_DIR, exist_ok=True)
 
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp'}
@@ -38,7 +42,7 @@ IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp'}
 # =========================================================================
 
 sys.path.insert(0, BASE_DIR)
-from train_unet import AttentionUNet, compute_metrics
+from train_unet import AttentionUNet, CLASS_NAMES, CLASS_RGB, NUM_CLASSES, compute_multiclass_metrics
 
 
 # =========================================================================
@@ -55,15 +59,17 @@ def load_and_preprocess(img_path: str, size: int) -> tuple[torch.Tensor, tuple[i
     return tensor, orig_size
 
 
-def postprocess(pred_tensor: torch.Tensor, orig_size: tuple[int, int],
-                threshold: float = 0.5) -> tuple[np.ndarray, np.ndarray]:
-    """Return (prob_map, binary_mask) at original image size."""
-    prob = pred_tensor.squeeze().cpu().numpy()  # [H, W]
-    prob_img = Image.fromarray((prob * 255).astype(np.uint8), 'L')
-    prob_img = prob_img.resize(orig_size, Image.LANCZOS)
-    prob_np = np.array(prob_img, dtype=np.float32) / 255.0
-    binary = (prob_np > threshold).astype(np.uint8) * 255
-    return prob_np, binary
+def postprocess(logits_tensor: torch.Tensor, orig_size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """Return (probabilities [C,H,W], label_mask [H,W]) at original image size."""
+    probs = F.softmax(logits_tensor, dim=1).squeeze(0).cpu().numpy()
+    resized_probs = []
+    for cls_prob in probs:
+        prob_img = Image.fromarray((cls_prob * 255).astype(np.uint8), 'L')
+        prob_img = prob_img.resize(orig_size, Image.LANCZOS)
+        resized_probs.append(np.array(prob_img, dtype=np.float32) / 255.0)
+    prob_np = np.stack(resized_probs, axis=0)
+    label_mask = np.argmax(prob_np, axis=0).astype(np.uint8)
+    return prob_np, label_mask
 
 
 # =========================================================================
@@ -95,22 +101,32 @@ def predict_with_tta(model: torch.nn.Module, tensor: torch.Tensor,
 # Visualization
 # =========================================================================
 
-def make_overlay(img_path: str, binary_mask: np.ndarray, gt_mask: np.ndarray | None) -> Image.Image:
+def label_mask_to_rgb(label_mask: np.ndarray) -> Image.Image:
+    rgb = np.zeros((*label_mask.shape, 3), dtype=np.uint8)
+    for cls, color in CLASS_RGB.items():
+        rgb[label_mask == cls] = color
+    return Image.fromarray(rgb, 'RGB')
+
+
+def blend_label_overlay(orig: Image.Image, label_mask: np.ndarray, alpha: float = 0.45) -> Image.Image:
+    overlay = label_mask_to_rgb(label_mask).resize(orig.size, Image.NEAREST)
+    mask = Image.fromarray((label_mask > 0).astype(np.uint8) * 255, 'L').resize(orig.size, Image.NEAREST)
+    blended = Image.blend(orig, overlay, alpha)
+    return Image.composite(blended, orig, mask)
+
+
+def make_overlay(img_path: str, pred_label: np.ndarray, gt_label: np.ndarray | None) -> Image.Image:
     """Create side-by-side visualization: original | prediction | GT (if available)."""
     orig = Image.open(img_path).convert('RGB')
     W, H = orig.size
 
-    pred_pil = Image.fromarray(binary_mask, 'L').resize((W, H), Image.NEAREST)
-    pred_rgb = Image.new('RGB', (W, H), (0, 0, 0))
-    red_overlay = Image.new('RGB', (W, H), (255, 80, 80))
-    pred_rgb = Image.composite(red_overlay, orig, pred_pil)
+    pred_rgb = blend_label_overlay(orig, pred_label)
 
     panels = [orig, pred_rgb]
     labels = ['Original', 'Prediction']
 
-    if gt_mask is not None:
-        gt_pil = Image.fromarray(gt_mask, 'L').resize((W, H), Image.NEAREST)
-        gt_rgb = Image.composite(Image.new('RGB', (W, H), (80, 255, 80)), orig, gt_pil)
+    if gt_label is not None:
+        gt_rgb = blend_label_overlay(orig, gt_label)
         panels.append(gt_rgb)
         labels.append('Ground Truth')
 
@@ -126,6 +142,10 @@ def make_overlay(img_path: str, binary_mask: np.ndarray, gt_mask: np.ndarray | N
     return combined
 
 
+def _label_mask_path(mask_dir: str, stem: str, ext: str) -> str:
+    return os.path.join(mask_dir, f'{stem}_label_mask{ext}')
+
+
 # =========================================================================
 # Main inference loop
 # =========================================================================
@@ -138,7 +158,7 @@ def run_inference(args):
     )
     print(f"Device: {device}")
 
-    ckpt_path = args.ckpt or os.path.join(CKPT_DIR, 'best_model.pth')
+    ckpt_path = args.ckpt or os.path.join(CKPT_DIR, 'best_model_multiclass.pth')
     if not os.path.exists(ckpt_path):
         print(f"Checkpoint not found: {ckpt_path}")
         print("Run train_unet.py first.")
@@ -147,14 +167,15 @@ def run_inference(args):
     ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
     saved_args = ckpt.get('args', {})
     img_size = saved_args.get('size', 512)
+    num_classes = int(ckpt.get('num_classes', NUM_CLASSES))
 
-    model = AttentionUNet(in_channels=1, out_channels=1, features=[32, 64, 128, 256])
+    model = AttentionUNet(in_channels=1, out_channels=num_classes, features=[32, 64, 128, 256])
     model.load_state_dict(ckpt['model_state'])
     model.to(device).eval()
 
     val_dice = ckpt.get('val_dice', float('nan'))
-    print(f"Loaded checkpoint: epoch {ckpt.get('epoch', '?')} | best val Dice: {val_dice:.4f}")
-    print(f"Input size: {img_size}x{img_size} | TTA: {args.tta} | Threshold: {args.threshold}\n")
+    print(f"Loaded checkpoint: epoch {ckpt.get('epoch', '?')} | best mean foreground Dice: {val_dice:.4f}")
+    print(f"Input size: {img_size}x{img_size} | classes: {num_classes} | TTA: {args.tta}\n")
 
     test_files = sorted([
         f for f in os.listdir(TEST_IMG_DIR)
@@ -176,56 +197,65 @@ def run_inference(args):
             with torch.no_grad():
                 pred_tensor = model(tensor.to(device))
 
-        prob_np, binary = postprocess(pred_tensor, orig_size, threshold=args.threshold)
+        prob_np, pred_label = postprocess(pred_tensor, orig_size)
 
-        # Save binary prediction mask
-        pred_mask_path = os.path.join(PRED_DIR, f'{stem}_pred.png')
-        Image.fromarray(binary, 'L').save(pred_mask_path)
+        # Save multiclass prediction masks
+        pred_label_path = os.path.join(PRED_DIR, f'{stem}_pred_label.png')
+        Image.fromarray(pred_label, 'L').save(pred_label_path)
+        for cls in range(1, num_classes):
+            cls_name = CLASS_NAMES.get(cls, f'class_{cls}')
+            cls_mask = (pred_label == cls).astype(np.uint8) * 255
+            Image.fromarray(cls_mask, 'L').save(os.path.join(PRED_DIR, f'{stem}_{cls_name}.png'))
 
         # Load GT mask if available
-        gt_mask_np = None
-        gt_mask_pil = None
+        gt_label_np = None
         for ext in ['.png', '.jpg']:
-            gt_path = os.path.join(TEST_MASK_DIR, f'{stem}_mask{ext}')
+            gt_path = _label_mask_path(TEST_MASK_DIR, stem, ext)
             if os.path.exists(gt_path):
-                gt_mask_pil = Image.open(gt_path).convert('L')
-                gt_arr = np.array(gt_mask_pil.resize(orig_size, Image.NEAREST), dtype=np.uint8)
-                gt_mask_np = gt_arr
+                gt_label_pil = Image.open(gt_path).convert('L')
+                gt_label_np = np.array(gt_label_pil.resize(orig_size, Image.NEAREST), dtype=np.uint8)
+                gt_label_np = np.clip(gt_label_np, 0, num_classes - 1)
                 break
 
         # Compute metrics if GT available
-        if gt_mask_np is not None:
-            pred_t = torch.from_numpy(binary.astype(np.float32) / 255.0).unsqueeze(0).unsqueeze(0)
-            gt_t = torch.from_numpy((gt_mask_np > 127).astype(np.float32)).unsqueeze(0).unsqueeze(0)
-            m = compute_metrics(pred_t, gt_t, threshold=0.5)
+        if gt_label_np is not None:
+            pred_logits = torch.from_numpy(prob_np).unsqueeze(0)
+            gt_t = torch.from_numpy(gt_label_np.astype(np.int64)).unsqueeze(0)
+            m = compute_multiclass_metrics(pred_logits, gt_t, num_classes=num_classes)
             m['file'] = fname
             all_metrics.append(m)
-            metric_str = f"  dice={m['dice']:.3f} iou={m['iou']:.3f}"
+            metric_str = (
+                f"  mean_dice={m.get('mean_foreground_dice', 0.0):.3f} "
+                f"artery={m.get('artery_dice', 0.0):.3f} "
+                f"vein={m.get('vein_dice', 0.0):.3f}"
+            )
         else:
             metric_str = ""
 
         # Overlay visualization
-        overlay = make_overlay(img_path, binary, gt_mask_np)
+        overlay = make_overlay(img_path, pred_label, gt_label_np)
         overlay.save(os.path.join(PRED_DIR, f'{stem}_overlay.png'))
 
-        print(f"[{fname}]{metric_str} → {pred_mask_path}")
+        print(f"[{fname}]{metric_str} → {pred_label_path}")
 
     # Summary
     if all_metrics:
-        avg_dice = np.mean([m['dice'] for m in all_metrics])
-        avg_iou = np.mean([m['iou'] for m in all_metrics])
-        avg_sens = np.mean([m['sensitivity'] for m in all_metrics])
-        avg_spec = np.mean([m['specificity'] for m in all_metrics])
+        mean_metrics = {}
+        metric_keys = [key for key in all_metrics[0] if key != 'file']
+        for key in metric_keys:
+            values = [
+                m[key] for m in all_metrics
+                if key in m and not (isinstance(m[key], float) and math.isnan(m[key]))
+            ]
+            mean_metrics[key] = float(np.mean(values)) if values else float('nan')
         print(f"\n--- Test set metrics ({len(all_metrics)} images with GT) ---")
-        print(f"  Dice:        {avg_dice:.4f}")
-        print(f"  IoU:         {avg_iou:.4f}")
-        print(f"  Sensitivity: {avg_sens:.4f}")
-        print(f"  Specificity: {avg_spec:.4f}")
+        for key, value in mean_metrics.items():
+            print(f"  {key}: {value:.4f}")
 
         metrics_out = {
             'per_image': all_metrics,
-            'mean': {'dice': avg_dice, 'iou': avg_iou,
-                     'sensitivity': avg_sens, 'specificity': avg_spec}
+            'mean': mean_metrics,
+            'class_names': {str(k): v for k, v in CLASS_NAMES.items()},
         }
         metrics_path = os.path.join(PRED_DIR, 'metrics.json')
         with open(metrics_path, 'w') as f:
@@ -240,19 +270,21 @@ def run_inference(args):
 
 def _plot_per_image_metrics(metrics: list[dict]):
     names = [m['file'] for m in metrics]
-    dices = [m['dice'] for m in metrics]
-    ious = [m['iou'] for m in metrics]
+    mean_dices = [m.get('mean_foreground_dice', 0.0) for m in metrics]
+    artery_dices = [m.get('artery_dice', 0.0) for m in metrics]
+    vein_dices = [m.get('vein_dice', 0.0) for m in metrics]
 
     x = np.arange(len(names))
     fig, ax = plt.subplots(figsize=(max(8, len(names) * 0.5), 5))
-    ax.bar(x - 0.2, dices, 0.4, label='Dice', color='steelblue')
-    ax.bar(x + 0.2, ious, 0.4, label='IoU', color='coral')
+    ax.bar(x - 0.25, mean_dices, 0.25, label='Mean Dice', color='steelblue')
+    ax.bar(x, artery_dices, 0.25, label='Artery Dice', color='firebrick')
+    ax.bar(x + 0.25, vein_dices, 0.25, label='Vein Dice', color='royalblue')
     ax.set_xticks(x)
     ax.set_xticklabels([os.path.splitext(n)[0] for n in names], rotation=45, ha='right', fontsize=7)
     ax.set_ylabel('Score')
-    ax.set_title('Per-image Dice & IoU on Test set')
+    ax.set_title('Per-image multiclass Dice on Test set')
     ax.legend()
-    ax.axhline(np.mean(dices), color='steelblue', linestyle='--', alpha=0.5, label=f'Mean Dice={np.mean(dices):.3f}')
+    ax.axhline(np.mean(mean_dices), color='steelblue', linestyle='--', alpha=0.5)
     plt.tight_layout()
     out = os.path.join(PRED_DIR, 'per_image_metrics.png')
     plt.savefig(out, dpi=150)
@@ -263,11 +295,11 @@ def _plot_per_image_metrics(metrics: list[dict]):
 def main():
     parser = argparse.ArgumentParser(description="Test Attention U-Net on OCT images")
     parser.add_argument('--ckpt', type=str, default=None,
-                        help="Path to checkpoint (default: checkpoints/best_model.pth)")
+                        help="Path to checkpoint (default: checkpoints_artery_vein/best_model_multiclass.pth)")
     parser.add_argument('--tta', action='store_true',
                         help="Enable test-time augmentation (4 flips, averaged)")
     parser.add_argument('--threshold', type=float, default=0.5,
-                        help="Binarization threshold for predictions")
+                        help="Ignored for multiclass checkpoints; kept for CLI compatibility")
     args = parser.parse_args()
     run_inference(args)
 

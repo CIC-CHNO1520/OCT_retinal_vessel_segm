@@ -29,12 +29,25 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TRAIN_RAW_DIR = os.path.join(BASE_DIR, 'OCT_Dataset_axial', 'Training')
 TRAIN_IMG_DIR = os.path.join(TRAIN_RAW_DIR, 'Annotated_Bscan')
 TRAIN_MASK_DIR = os.path.join(BASE_DIR, 'OCT_Dataset_axial', 'Training', 'masks')
-CKPT_DIR = os.path.join(BASE_DIR, 'checkpoints')
+CKPT_DIR = os.path.join(BASE_DIR, 'checkpoints_artery_vein')
 os.makedirs(CKPT_DIR, exist_ok=True)
 
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp'}
 IR_SPLIT_W = 496
 IR_CROP_BOTTOM = 100
+NUM_CLASSES = 4
+CLASS_NAMES = {
+    0: 'background',
+    1: 'artery',
+    2: 'vein',
+    3: 'unknown',
+}
+CLASS_RGB = {
+    0: (0, 0, 0),
+    1: (230, 40, 40),
+    2: (40, 90, 240),
+    3: (150, 150, 150),
+}
 
 
 def _is_ir_bscan_file(rel_path: str) -> bool:
@@ -65,6 +78,11 @@ def _mask_path_for_source(mask_dir: str, rel_path: str) -> str:
     return os.path.join(mask_dir, f'{stem}_mask.png')
 
 
+def _label_mask_path_for_source(mask_dir: str, rel_path: str) -> str:
+    stem = os.path.splitext(os.path.basename(rel_path))[0]
+    return os.path.join(mask_dir, f'{stem}_label_mask.png')
+
+
 def _bscan_from_training_source(path: str, rel_path: str) -> Image.Image:
     img = Image.open(path)
     if _is_ir_bscan_file(rel_path):
@@ -84,7 +102,7 @@ def prepare_annotated_bscan_folder(
     os.makedirs(out_dir, exist_ok=True)
     exported = 0
     for rel_path in _discover_training_sources(raw_dir):
-        mask_path = _mask_path_for_source(mask_dir, rel_path)
+        mask_path = _label_mask_path_for_source(mask_dir, rel_path)
         if not os.path.exists(mask_path):
             continue
         stem = os.path.splitext(os.path.basename(rel_path))[0]
@@ -182,24 +200,35 @@ class AttentionUNet(nn.Module):
             skip = att(g=x, x=skip)
             x = conv(torch.cat([skip, x], dim=1))
 
-        return torch.sigmoid(self.final(x))
+        return self.final(x)
 
 
 # =========================================================================
 # Loss
 # =========================================================================
 
-def dice_loss(pred: torch.Tensor, target: torch.Tensor, smooth: float = 1.0) -> torch.Tensor:
-    pred_flat = pred.view(-1)
-    tgt_flat = target.view(-1)
-    intersection = (pred_flat * tgt_flat).sum()
-    return 1 - (2 * intersection + smooth) / (pred_flat.sum() + tgt_flat.sum() + smooth)
+def multiclass_dice_loss(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    num_classes: int = NUM_CLASSES,
+    smooth: float = 1.0,
+) -> torch.Tensor:
+    probs = F.softmax(logits, dim=1)
+    target_1h = F.one_hot(target.long(), num_classes=num_classes).permute(0, 3, 1, 2).float()
+    losses = []
+    for cls in range(1, num_classes):
+        pred_flat = probs[:, cls].contiguous().view(-1)
+        tgt_flat = target_1h[:, cls].contiguous().view(-1)
+        intersection = (pred_flat * tgt_flat).sum()
+        dice = (2 * intersection + smooth) / (pred_flat.sum() + tgt_flat.sum() + smooth)
+        losses.append(1 - dice)
+    return torch.stack(losses).mean()
 
 
-def combined_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    bce = F.binary_cross_entropy(pred, target)
-    dice = dice_loss(pred, target)
-    return 0.5 * bce + 0.5 * dice
+def combined_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    ce = F.cross_entropy(logits, target.long())
+    dice = multiclass_dice_loss(logits, target)
+    return 0.5 * ce + 0.5 * dice
 
 
 # =========================================================================
@@ -213,13 +242,13 @@ class VesselDataset(Dataset):
         self.size = size
         self.augment = augment
 
-        mask_files = {os.path.splitext(f)[0] for f in os.listdir(mask_dir) if f.endswith('_mask.png')}
+        mask_files = {os.path.splitext(f)[0] for f in os.listdir(mask_dir) if f.endswith('_label_mask.png')}
         self.pairs: list[tuple[str, str]] = []
         for f in sorted(os.listdir(img_dir)):
             if os.path.splitext(f)[1].lower() not in IMAGE_EXTS:
                 continue
             stem = os.path.splitext(f)[0]
-            mask_stem = f'{stem}_mask'
+            mask_stem = f'{stem}_label_mask'
             if mask_stem in mask_files:
                 self.pairs.append((
                     os.path.join(img_dir, f),
@@ -231,7 +260,7 @@ class VesselDataset(Dataset):
                 f"No image-mask pairs found.\n"
                 f"  Images: {img_dir}\n"
                 f"  Masks:  {mask_dir}\n"
-                f"Run annotate_vessels.py first to create masks."
+                f"Run annotate_vessels.py first to create label masks."
             )
         print(f"Found {len(self.pairs)} annotated image(s).")
 
@@ -246,8 +275,9 @@ class VesselDataset(Dataset):
         img, mask = self._augment(img, mask)
 
         img_t = TF.to_tensor(img)           # [1, H, W] in [0,1]
-        mask_t = TF.to_tensor(mask).float() # [1, H, W] in [0,1]
-        mask_t = (mask_t > 0.5).float()     # binarize
+        mask_np = np.array(mask, dtype=np.int64)
+        mask_np = np.clip(mask_np, 0, NUM_CLASSES - 1)
+        mask_t = torch.from_numpy(mask_np).long()  # [H, W], values 0..3
 
         return img_t, mask_t
 
@@ -308,21 +338,35 @@ class VesselDataset(Dataset):
 # Metrics
 # =========================================================================
 
-def compute_metrics(pred: torch.Tensor, target: torch.Tensor, threshold: float = 0.5):
-    pred_bin = (pred > threshold).float()
-    tgt = target.float()
+def compute_multiclass_metrics(logits: torch.Tensor, target: torch.Tensor, num_classes: int = NUM_CLASSES):
+    pred = torch.argmax(logits, dim=1)
+    metrics = {}
+    foreground_dice = []
+    foreground_iou = []
 
-    tp = (pred_bin * tgt).sum().item()
-    fp = (pred_bin * (1 - tgt)).sum().item()
-    fn = ((1 - pred_bin) * tgt).sum().item()
-    tn = ((1 - pred_bin) * (1 - tgt)).sum().item()
+    for cls in range(1, num_classes):
+        pred_cls = pred == cls
+        tgt_cls = target == cls
+        tp = (pred_cls & tgt_cls).sum().item()
+        fp = (pred_cls & ~tgt_cls).sum().item()
+        fn = (~pred_cls & tgt_cls).sum().item()
+        if tp + fp + fn == 0:
+            dice = float('nan')
+            iou = float('nan')
+        else:
+            dice = (2 * tp + 1e-7) / (2 * tp + fp + fn + 1e-7)
+            iou = (tp + 1e-7) / (tp + fp + fn + 1e-7)
+        name = CLASS_NAMES.get(cls, f'class_{cls}')
+        metrics[f'{name}_dice'] = dice
+        metrics[f'{name}_iou'] = iou
+        if not math.isnan(dice):
+            foreground_dice.append(dice)
+        if not math.isnan(iou):
+            foreground_iou.append(iou)
 
-    dice = (2 * tp + 1e-7) / (2 * tp + fp + fn + 1e-7)
-    iou = (tp + 1e-7) / (tp + fp + fn + 1e-7)
-    sensitivity = (tp + 1e-7) / (tp + fn + 1e-7)
-    specificity = (tn + 1e-7) / (tn + fp + 1e-7)
-
-    return {'dice': dice, 'iou': iou, 'sensitivity': sensitivity, 'specificity': specificity}
+    metrics['mean_foreground_dice'] = float(np.mean(foreground_dice)) if foreground_dice else 0.0
+    metrics['mean_foreground_iou'] = float(np.mean(foreground_iou)) if foreground_iou else 0.0
+    return metrics
 
 
 # =========================================================================
@@ -330,6 +374,9 @@ def compute_metrics(pred: torch.Tensor, target: torch.Tensor, threshold: float =
 # =========================================================================
 
 def train(args):
+    ckpt_dir = getattr(args, 'ckpt_dir', CKPT_DIR)
+    os.makedirs(ckpt_dir, exist_ok=True)
+
     device = (
         torch.device('mps') if torch.backends.mps.is_available()
         else torch.device('cuda') if torch.cuda.is_available()
@@ -360,7 +407,7 @@ def train(args):
     val_loader = DataLoader(val_set, batch_size=1, shuffle=False,
                             num_workers=0, pin_memory=False)
 
-    model = AttentionUNet(in_channels=1, out_channels=1,
+    model = AttentionUNet(in_channels=1, out_channels=NUM_CLASSES,
                           features=[32, 64, 128, 256], dropout=0.2).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model parameters: {n_params:,}")
@@ -369,8 +416,16 @@ def train(args):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
     best_val_dice = 0.0
-    best_ckpt = os.path.join(CKPT_DIR, 'best_model.pth')
-    history = {'train_loss': [], 'val_loss': [], 'val_dice': [], 'val_iou': []}
+    best_ckpt = os.path.join(ckpt_dir, 'best_model_multiclass.pth')
+    history = {
+        'train_loss': [],
+        'val_loss': [],
+        'val_mean_foreground_dice': [],
+        'val_mean_foreground_iou': [],
+        'val_artery_dice': [],
+        'val_vein_dice': [],
+        'val_unknown_dice': [],
+    }
 
     print(f"\nTraining: {n_train} images | Validation: {n_val} images")
     print(f"Epochs: {args.epochs} | Batch: {args.batch} | LR: {args.lr} | Size: {args.size}x{args.size}\n")
@@ -384,8 +439,8 @@ def train(args):
         for imgs, masks in train_loader:
             imgs, masks = imgs.to(device), masks.to(device)
             optimizer.zero_grad()
-            preds = model(imgs)
-            loss = combined_loss(preds, masks)
+            logits = model(imgs)
+            loss = combined_loss(logits, masks)
             loss.backward()
             optimizer.step()
             train_loss += loss.item() * imgs.size(0)
@@ -394,66 +449,89 @@ def train(args):
         # --- Validate ---
         model.eval()
         val_loss = 0.0
-        all_metrics = {'dice': 0, 'iou': 0, 'sensitivity': 0, 'specificity': 0}
+        metric_totals = None
+        metric_counts = None
         with torch.no_grad():
             for imgs, masks in val_loader:
                 imgs, masks = imgs.to(device), masks.to(device)
-                preds = model(imgs)
-                loss = combined_loss(preds, masks)
+                logits = model(imgs)
+                loss = combined_loss(logits, masks)
                 val_loss += loss.item()
-                m = compute_metrics(preds, masks)
-                for k in all_metrics:
-                    all_metrics[k] += m[k]
+                m = compute_multiclass_metrics(logits, masks)
+                if metric_totals is None:
+                    metric_totals = {k: 0.0 for k in m}
+                    metric_counts = {k: 0 for k in m}
+                for k, v in m.items():
+                    if isinstance(v, float) and math.isnan(v):
+                        continue
+                    metric_totals[k] += v
+                    metric_counts[k] += 1
         val_loss /= len(val_set)
-        for k in all_metrics:
-            all_metrics[k] /= len(val_set)
+        all_metrics = {}
+        for k, total in (metric_totals or {}).items():
+            count = (metric_counts or {}).get(k, 0)
+            all_metrics[k] = total / count if count else float('nan')
 
         scheduler.step()
 
         history['train_loss'].append(train_loss)
         history['val_loss'].append(val_loss)
-        history['val_dice'].append(all_metrics['dice'])
-        history['val_iou'].append(all_metrics['iou'])
+        history['val_mean_foreground_dice'].append(all_metrics.get('mean_foreground_dice', 0.0))
+        history['val_mean_foreground_iou'].append(all_metrics.get('mean_foreground_iou', 0.0))
+        history['val_artery_dice'].append(all_metrics.get('artery_dice', 0.0))
+        history['val_vein_dice'].append(all_metrics.get('vein_dice', 0.0))
+        history['val_unknown_dice'].append(all_metrics.get('unknown_dice', 0.0))
 
         elapsed = time.time() - t0
         print(f"Epoch [{epoch:3d}/{args.epochs}] "
               f"loss {train_loss:.4f} | val_loss {val_loss:.4f} | "
-              f"dice {all_metrics['dice']:.4f} | iou {all_metrics['iou']:.4f} | "
-              f"sens {all_metrics['sensitivity']:.4f} | spec {all_metrics['specificity']:.4f} | "
+              f"mean_dice {all_metrics.get('mean_foreground_dice', 0.0):.4f} | "
+              f"artery {all_metrics.get('artery_dice', 0.0):.4f} | "
+              f"vein {all_metrics.get('vein_dice', 0.0):.4f} | "
+              f"unknown {all_metrics.get('unknown_dice', 0.0):.4f} | "
               f"{elapsed:.1f}s")
 
-        if all_metrics['dice'] > best_val_dice:
-            best_val_dice = all_metrics['dice']
+        score = all_metrics.get('mean_foreground_dice', 0.0)
+        if isinstance(score, float) and math.isnan(score):
+            score = 0.0
+        if score > best_val_dice:
+            best_val_dice = score
             torch.save({
                 'epoch': epoch,
                 'model_state': model.state_dict(),
                 'optimizer_state': optimizer.state_dict(),
                 'val_dice': best_val_dice,
+                'val_metrics': all_metrics,
+                'num_classes': NUM_CLASSES,
+                'class_names': CLASS_NAMES,
                 'args': vars(args),
             }, best_ckpt)
-            print(f"  → Best model saved (dice={best_val_dice:.4f})")
+            print(f"  → Best model saved (mean foreground dice={best_val_dice:.4f})")
 
     # Save last checkpoint
     torch.save({
         'epoch': args.epochs,
         'model_state': model.state_dict(),
-        'val_dice': all_metrics['dice'],
+        'val_dice': all_metrics.get('mean_foreground_dice', 0.0),
+        'val_metrics': all_metrics,
+        'num_classes': NUM_CLASSES,
+        'class_names': CLASS_NAMES,
         'args': vars(args),
-    }, os.path.join(CKPT_DIR, 'last_model.pth'))
+    }, os.path.join(ckpt_dir, 'last_model_multiclass.pth'))
 
     # Save history
-    history_path = os.path.join(CKPT_DIR, 'history.json')
+    history_path = os.path.join(ckpt_dir, 'history_multiclass.json')
     with open(history_path, 'w') as f:
         json.dump(history, f)
 
     # Plot
-    _plot_history(history)
+    _plot_history(history, ckpt_dir)
 
-    print(f"\nTraining complete. Best val Dice: {best_val_dice:.4f}")
+    print(f"\nTraining complete. Best mean foreground Dice: {best_val_dice:.4f}")
     print(f"Best checkpoint: {best_ckpt}")
 
 
-def _plot_history(history: dict):
+def _plot_history(history: dict, ckpt_dir: str = CKPT_DIR):
     fig, axes = plt.subplots(1, 2, figsize=(12, 4))
 
     axes[0].plot(history['train_loss'], label='Train Loss')
@@ -463,15 +541,17 @@ def _plot_history(history: dict):
     axes[0].set_title('Loss curves')
     axes[0].legend()
 
-    axes[1].plot(history['val_dice'], label='Val Dice')
-    axes[1].plot(history['val_iou'], label='Val IoU')
+    axes[1].plot(history['val_mean_foreground_dice'], label='Mean foreground Dice')
+    axes[1].plot(history['val_artery_dice'], label='Artery Dice')
+    axes[1].plot(history['val_vein_dice'], label='Vein Dice')
+    axes[1].plot(history['val_unknown_dice'], label='Unknown Dice')
     axes[1].set_xlabel('Epoch')
     axes[1].set_ylabel('Score')
-    axes[1].set_title('Validation metrics')
+    axes[1].set_title('Validation Dice by class')
     axes[1].legend()
 
     plt.tight_layout()
-    out = os.path.join(CKPT_DIR, 'training_curves.png')
+    out = os.path.join(ckpt_dir, 'training_curves_multiclass.png')
     plt.savefig(out, dpi=150)
     plt.close()
     print(f"Training curves saved: {out}")
@@ -483,6 +563,11 @@ def main():
     parser.add_argument('--batch', type=int, default=4)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--size', type=int, default=512, help="Input image size (square)")
+    parser.add_argument(
+        '--ckpt-dir',
+        default=CKPT_DIR,
+        help="Output checkpoint directory (default: checkpoints_artery_vein; existing checkpoints/ is left untouched)",
+    )
     args = parser.parse_args()
     train(args)
 

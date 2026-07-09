@@ -16,7 +16,7 @@ import os
 import sys
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CKPT_BEST = os.path.join(BASE_DIR, 'checkpoints', 'best_model.pth')
+CKPT_BEST = os.path.join(BASE_DIR, 'checkpoints_artery_vein', 'best_model_multiclass.pth')
 PRED_DIR  = os.path.join(BASE_DIR, 'OCT_Dataset_axial', 'Test', 'predictions')
 
 
@@ -36,6 +36,7 @@ def cmd_train(args):
         batch=args.batch,
         lr=args.lr,
         size=args.size,
+        ckpt_dir=args.ckpt_dir,
     )
     train_unet.train(train_args)
 
@@ -145,6 +146,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument('--lr',     type=float, default=1e-4)
     p_train.add_argument('--size',   type=int,   default=512,
                          help='Square input size for the model')
+    p_train.add_argument('--ckpt-dir', type=str,
+                         default=os.path.join(BASE_DIR, 'checkpoints_artery_vein'),
+                         help='Output checkpoint directory for artery/vein model')
 
     # test / inference
     p_test = sub.add_parser('test', help='Run inference on the Test set')
@@ -153,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_test.add_argument('--tta',       action='store_true',
                         help='Enable test-time augmentation (4 flips averaged)')
     p_test.add_argument('--threshold', type=float, default=0.5,
-                        help='Binarisation threshold (default: 0.5)')
+                        help='Ignored for multiclass checkpoints; kept for CLI compatibility')
     p_test.add_argument('--show',      action='store_true',
                         help='Open result viewer after inference')
 
@@ -163,6 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument('--batch',  type=int,   default=4)
     p_all.add_argument('--lr',     type=float, default=1e-4)
     p_all.add_argument('--size',   type=int,   default=512)
+    p_all.add_argument('--ckpt-dir', type=str,
+                       default=os.path.join(BASE_DIR, 'checkpoints_artery_vein'))
     p_all.add_argument('--tta',    action='store_true')
     p_all.add_argument('--threshold', type=float, default=0.5)
     p_all.add_argument('--show',   action='store_true')
