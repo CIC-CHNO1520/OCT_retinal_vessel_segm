@@ -10,8 +10,10 @@ For step-by-step annotation instructions, see [USER_GUIDE.md](USER_GUIDE.md).
 - `master_run.py` - convenience entry point for annotation, training, and inference.
 - `train_unet.py` - Attention U-Net training script.
 - `test_unet.py` - model inference and overlay generation.
+- `vessel_graph_av.py` - vessel-graph artery/vein classification (segment features + topological seed propagation).
 - `ir_vessel_segmentation.py` - classical IR vessel segmentation workflow.
 - `ir_vessel_segmentation_dl.py` - deep-learning IR vessel segmentation workflow.
+- `ir_av_preseed.py` - pre-seed the IR labeling GUI with artery/vein predictions from the lateral model (see [Pre-seeding artery/vein](#pre-seeding-arteryvein)).
 - `axial_vessel_detection.py` - classical axial OCT vessel detection workflow.
 - `axial_vessel_detection_dl.py` - deep-learning axial OCT vessel detection workflow.
 - `registration_manual_check.py` - manual B-scan to IR correspondence checker.
@@ -21,6 +23,7 @@ For step-by-step annotation instructions, see [USER_GUIDE.md](USER_GUIDE.md).
 Local datasets, checkpoints, generated annotations, and trained weights are intentionally kept out of version control. Place or generate them under the project root as needed:
 
 - `Dataset/` - source Heidelberg `.E2E` scans for annotation.
+- `IR_Annotations/` - IR localizer artery/vein/unknown vessel labels from the first-stage GUI.
 - `OCT_Dataset_axial/Training/` - training B-scans, masks, and exported annotated B-scans.
 - `OCT_Dataset_axial/Test/` - test B-scans.
 - `OCT_Dataset_axial/Test/predictions/` - inference overlays and predictions.
@@ -48,6 +51,60 @@ Open the annotation GUI:
 ```bash
 python annotate_vessels.py
 ```
+
+This opens a first-stage IR vessel labeling window before the B-scan annotation window. It shows synchronized IR image, vessel probability, and vessel mask panels with `IR contrast`, `Threshold`, `Min size`, `Mark seed`, `A/V apply`, `Erase all`, `Erase manual correction`, `Optic disc`, `Brush`, `Keep manual corrections`, and `Confirm` controls. A `Shortcuts` box in the lower right lists every key binding; `↑`/`↓` resize the brush and eraser without leaving the vessel you are working on. Select artery, vein, or unknown, then mark vessel seed points or short dragged segments on the IR image, probability panel, or vessel mask. Press `A/V apply` or `R` to classify the whole vessel tree from those seeds. The candidate mask bridges close paired edges from hollow-looking vessels before skeletonization.
+
+### Pre-seeding artery/vein
+
+`models/unet_ir_selftrain.pth` is a 3-class model (background / artery / vein): it is
+pretrained on CHASE+DRIVE vessel masks, then fine-tuned on RAVIR. `ir_vessel_segmentation_dl`
+merges artery and vein into one mask because the OCT pipeline only wants geometry.
+`ir_av_preseed.py` keeps the classes apart and writes them to `IR_Annotations/` as
+*seeds*, so the GUI opens with the tree pre-classified and `A/V apply` grows it:
+
+```bash
+python ir_av_preseed.py Dataset/scan.E2E --dry-run --preview qc.png   # look first
+python ir_av_preseed.py Dataset/scan.E2E                              # then write
+```
+
+**This does not currently work on the 30° Heidelberg E2E localizers in `Dataset/`.**
+The model's vessel *geometry* transfers, but its artery/vein head collapses: on
+`BAXmar_OD_...horizontal_9.E2E` it labels ~84% of vessel pixels vein and yields 18
+confident artery pixels against 16412 vein, where on RAVIR it splits a healthy 40-56%
+artery. Known non-causes, each tested and ruled out: intensity/contrast (histogram
+matching and CLAHE do not recover arteries), optic-disc centring (disc-free crops of
+RAVIR still classify fine), and physical scale (RAVIR's burnt-in bar measures
+200 µm / 17 px = 11.8 µm/px against the localizer's 0.0390625°/px = 11.3 µm/px -- they
+already agree). Upsampling the localizer ~3x does rebalance the output, but there is no
+A/V ground truth for these scans, so a balanced split is not evidence of a correct one.
+
+`ir_av_preseed.py` therefore refuses to write when the artery/vein split is degenerate
+(see `MIN_CLASS_SHARE`) rather than seeding a whole tree with the wrong class -- a wrong
+seed propagates on `A/V apply` and has to be *noticed* before it can be undone, whereas
+an unlabelled vessel just costs a click. Label these scans by hand for now; the route to
+making this work is fine-tuning on your own labelled localizers, which the GUI produces.
+
+### Vessel detection
+
+The IR localizer is dominated by mottled choroidal and nerve-fibre texture. A plain local-darkness threshold has no shape prior and fires on all of it, so `dark_vessel_probability` uses a **Sato tubularity filter** (responds to ridges, suppresses blobs) multiplied by a **local-darkness gate** (discards *bright* ridges such as the foveal reflex and the disc rim). The candidate mask the A/V graph is built on then grows by hysteresis from confidently-detected vessel, and fills only small holes — an unbounded hole-fill is wrong once the mask is well connected, because the vasculature encloses large patches of retina.
+
+Default `Threshold` is 0.15, which yields roughly 8% of the image as vessel on a 6mm localizer. Raise it if texture leaks in, lower it if thin vessels break up.
+
+### How artery/vein classification works
+
+At the IR localizer's ~815 nm the hemoglobin absorption of arteries and veins is nearly identical (the Hb/HbO2 isosbestic point is ~800 nm), so arteries and veins differ photometrically by only a few percent — less than the illumination gradient across the image. Per-pixel appearance classification cannot work in this modality. `vessel_graph_av.py` uses topology instead, following the graph-based A/V literature (Rothaus 2009; Dashtbozorg 2014; Estrada 2015):
+
+- the skeleton is split at junctions into **segments**, and a segment carries one class along its whole length;
+- at a **bifurcation** every branch shares the parent's class;
+- at a **crossing** the two through-paths take *opposite* classes (arteries do not cross arteries, veins do not cross veins).
+
+These become same/opposite constraints solved with a parity union-find, so each constraint component has exactly two consistent labelings and **a single seed anywhere in it decides between them**. In practice one seed can label several trees: a crossing links an artery tree to a vein tree with an *opposite*-class constraint, so seeding one determines the other. Segments left unseeded and unreachable stay `unknown`, and the status line says how many trees still need a seed.
+
+**Pointing at a vessel the threshold missed.** The `Threshold` slider is a single compromise for the whole image: high enough to reject choroidal texture, which also loses faint or poorly-illuminated vessels. If you drop a seed where no vessel was detected, the tool re-thresholds *locally* around the click, lowering the level until it finds the vessel you are pointing at and stopping before it swells into texture. Clicking genuinely empty retina recovers nothing — it will not invent a vessel.
+
+**Low confidence is reported as `unknown`, not guessed.** A label is only asserted when the evidence supports it: seeds are authoritative, propagation through sound constraints inherits the seed's confidence, but anything whose label had to travel through a topology contradiction, or that the appearance model called near 50/50, comes back `unknown` (drawn white). On this modality a confident wrong colour costs you far more than an honest "I don't know" — you can see an unclassified vessel and drop a seed on it, but you have to *notice* a wrong red before you can fix it.
+
+Your seeds are authoritative — a seeded segment always keeps the class you gave it, so clicking a mistake always fixes it. The status line also reports **topology conflicts**: if it is non-zero, two vessels are fusing somewhere (usually vessels running nearly parallel rather than crossing cleanly) and that region needs manual correction. `P` toggles an IR zoom inset and `Q` toggles a mask zoom inset near the mouse.
 
 Annotate a specific E2E file:
 
@@ -90,6 +147,13 @@ By default, this writes to `checkpoints_artery_vein/best_model_multiclass.pth`. 
 - `Escape`: leave fullscreen.
 
 ## Generated Annotation Files
+
+First-stage IR labeling writes:
+
+- `IR_Annotations/<E2E name>_ir_label_mask.png`
+- `IR_Annotations/<E2E name>_ir_vessel_mask.png`
+- `IR_Annotations/<E2E name>_ir_overlay.png`
+- `IR_Annotations/<E2E name>_ir_labels.json`
 
 For each saved B-scan, the GUI writes:
 

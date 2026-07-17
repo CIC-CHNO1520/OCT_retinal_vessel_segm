@@ -482,10 +482,13 @@ def load_model(model_path: Path) -> tuple[UNet, int]:
     return model, out_ch
 
 
-def predict_fullimage(model: UNet, ir: np.ndarray, out_ch: int = 1) -> np.ndarray:
+def predict_class_probs(model: UNet, ir: np.ndarray, out_ch: int = 1) -> np.ndarray:
     """
     Run inference on the full IR image (padded to next multiple of 32).
-    Returns probability map (H, W) float32.
+
+    Returns the per-class probability stack (C, H, W) float32. For the 3-class
+    RAVIR model the channels are (background, artery, vein); for a binary model
+    the single channel is vessel probability.
     """
     H, W = ir.shape
     pad_h = (32 - H % 32) % 32
@@ -496,11 +499,24 @@ def predict_fullimage(model: UNet, ir: np.ndarray, out_ch: int = 1) -> np.ndarra
     with torch.no_grad():
         logits = model(t)
     if out_ch == 1:
-        prob = torch.sigmoid(logits).squeeze().cpu().numpy()
+        probs = torch.sigmoid(logits).squeeze(0).cpu().numpy()
     else:
         probs = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy()
-        prob = probs[1] + probs[2]
-    return prob[:H, :W]
+    return probs[:, :H, :W].astype(np.float32)
+
+
+def predict_fullimage(model: UNet, ir: np.ndarray, out_ch: int = 1) -> np.ndarray:
+    """
+    Vessel probability map (H, W) float32, artery and vein merged.
+
+    The artery/vein distinction is deliberately collapsed here because the OCT
+    pipeline downstream only needs vessel geometry. Use `predict_class_probs`
+    to keep the classes apart.
+    """
+    probs = predict_class_probs(model, ir, out_ch)
+    if out_ch == 1:
+        return probs[0]
+    return probs[1] + probs[2]
 
 
 def build_scan_footprint(vol: ep.EyeVolume, ir_shape: tuple) -> np.ndarray:

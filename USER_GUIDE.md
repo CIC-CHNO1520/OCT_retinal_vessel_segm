@@ -22,6 +22,11 @@ Open the file picker and choose a Heidelberg `.E2E` scan:
 python annotate_vessels.py
 ```
 
+The tool opens in two stages:
+
+1. IR vessel labeling: threshold vessels on the IR localizer, correct the vessel selection, and paint artery/vein/unknown labels.
+2. B-scan annotation: annotate vessel regions on each B-scan.
+
 Open a specific E2E file directly:
 
 ```bash
@@ -34,9 +39,62 @@ Use an explicit image folder and E2E file:
 python annotate_vessels.py OCT_Dataset_axial/Training --e2e Dataset/example.E2E
 ```
 
+Skip the first-stage IR labeling window when needed:
+
+```bash
+python annotate_vessels.py --skip-ir-label Dataset/example.E2E
+```
+
 The application opens fullscreen. Press `Escape` to leave fullscreen.
 
-## 3. Screen Layout
+## 3. IR Vessel Labeling Window
+
+Use this first window to create labels on the IR localizer before B-scan annotation starts. The layout follows the MorphOCT3D IR vessel-threshold correction GUI with three synchronized Matplotlib panels:
+
+- `IR image`: original IR localizer.
+- `IR vessel probability`: local-darkness probability map used for thresholding.
+- `Vessel mask`: corrected mask with artery, vein, unknown, and erased pixels.
+
+- `IR contrast`: two-handle display range slider for the IR panel.
+- `Threshold`: global vessel probability threshold for the automatic background mask.
+- `Min size (px)`: connected components smaller than this are removed from the automatic background mask.
+- `Mark seed`: mark artery/vein/unknown seed points or dragged segments to anchor the vessel tree. If you click where no vessel was detected, the threshold is lowered *locally* to recover the vessel you are pointing at (it will not invent one on empty retina).
+- `Eraser`: click the button to enter erase mode, then click or drag on the image to brush away part of the vessel mask (and any labels on it). Erased pixels disappear from the mask panel.
+- `Restore mask`: brush back the automatic mask, discarding your edits under the cursor.
+- `A/V apply`: build a vessel graph from the candidate map (segments split at junctions, crossings recovered from split junctions) and propagate your seeds through it, then classify the full vessel mask. Arteries and veins look almost identical at the IR localizer's ~815 nm, so classification is driven by topology, not appearance: a segment holds one class end to end, a bifurcation keeps the parent's class, and the two vessels at a crossing take opposite classes. One seed therefore labels an entire tree -- and often the crossing tree too.
+- `Local (px)`: radius used for permissive candidate-mask cleanup before random-forest classification.
+- `Erase all`: brush pixels out of the final vessel mask.
+- `Erase manual correction`: clear manual labels/seeds/erase edits so pixels return to the automatic threshold result.
+- `Optic disc` (`D`): draw a freeform outline around the optic disc; release to hold that whole region out of the vessel mask. The disc rim is a bright ridge and its vessels are stacked and unresolvable, so the detector fires on it at any threshold -- ringing it once is cheaper than tuning around it. Hold `Shift` while dragging to cut back a region you overshot, and `Z` undoes an outline whole. It survives `Erase manual correction`, wins over your own strokes, and is saved next to the labels as `*_ir_disc_mask.png` rather than as a label value, so nothing downstream has to learn a fifth class. It is reloaded when you reopen the scan.
+- `Brush` / `↑` `↓`: brush and eraser radius. The arrow keys change it with the pointer still over the vessel, which is usually where you want it.
+- `Brush (px)`: brush diameter for erasing and for seed points/segments.
+- `Keep manual corrections`: apply manual labels/erasures on top of the automatic threshold mask.
+- `Confirm`: save IR labels and continue to B-scan annotation. `Enter` does the same. What is saved is the vessel mask and its classification, **not the seed marks you drew**: a seed is painted as a full brush disc, and counting it as vessel bulges the mask wherever the disc overhangs the vessel it was marking. You still see your seeds while working -- they are dropped only on the way out, so the B-scan GUI gets vessels rather than brush prints. Vessel a seed genuinely recovered is kept; that is traced geometry, not the brush print.
+- `Skip`: continue without saving IR labels.
+- `Artery`, `Vein`, `Unknown`: choose the class for seed marking; shortcuts are `A`, `V`, and `U`.
+
+Mouse controls:
+
+- In `Mark seed` mode, click vessel points or drag short segments on the IR image, probability panel, or vessel mask.
+- Mark one seed per vessel tree, then press `A/V apply` or `R` to classify the whole vessel map.
+- You can keep tuning after classifying: moving `Threshold` or `Min size` rebuilds the vessel mask and clears the previous classification (which described a mask that no longer exists), while **keeping your seeds**. Press `A/V apply` again to reclassify on the new mask. Iterate until the mask looks right. You rarely need more than a seed or two: the status line reports how many trees are still unseeded (left `unknown`) and how many topology conflicts were found. Your seeds always win, so re-seeding a mislabelled segment fixes it.
+- RF labels the local vessel skeleton first, then propagates those labels back to the full vessel width so thick and thin portions of the same vessel remain one structure.
+- Hollow-looking vessels with two close edge responses are bridged during candidate-mask cleanup and treated as one vessel segment.
+- In erase modes, hold and drag on any panel for free-form erasing.
+- Use Matplotlib pan/zoom controls to inspect all three synchronized panels.
+- Press `P` to toggle a zoomed IR inset near the mouse. It draws the labels over the magnified IR at 45% opacity, so a stroke appears there as you make it -- you mark seeds on the IR panel, and this is the inset that follows the cursor while you do. The vessel stays visible under the colour, so you can see where the stroke landed relative to it.
+- Press `Q` to toggle a zoomed vessel-mask inset near the mouse.
+- Press `Z` to undo the last manual edit.
+- Press `R` to run random-forest correction/classification.
+
+First-stage IR labeling writes:
+
+- `IR_Annotations/<E2E name>_ir_label_mask.png`
+- `IR_Annotations/<E2E name>_ir_vessel_mask.png`
+- `IR_Annotations/<E2E name>_ir_overlay.png`
+- `IR_Annotations/<E2E name>_ir_labels.json`
+
+## 4. B-Scan Annotation Screen Layout
 
 The annotation window has four main areas:
 
@@ -47,7 +105,7 @@ The annotation window has four main areas:
 
 The status bar shows the current scan index, mask state, unsaved state, selected label, mode, and whether E2E geometry is active.
 
-## 4. Recommended Annotation Workflow
+## 5. Recommended Annotation Workflow
 
 1. Start the tool and choose the E2E scan.
 2. Move the pointer across the B-scan and verify the yellow marker tracks the correct IR location.
@@ -61,7 +119,7 @@ The status bar shows the current scan index, mask state, unsaved state, selected
 
 When all B-scans are complete, the tool exports the completed annotation package and moves the original E2E file to `Done/`.
 
-## 5. Drawing and Editing
+## 6. Drawing and Editing
 
 Draw mode is the default mode.
 
@@ -79,17 +137,17 @@ Modify mode is enabled with `M`.
 - Press `Delete` or `Backspace` to delete the selected ellipse.
 - Press `M` again to return to Draw mode.
 
-## 6. Labels
+## 7. Labels
 
 The tool stores three vessel labels:
 
 - Artery: label value `1`, displayed in red.
 - Vein: label value `2`, displayed in blue.
-- Unknown: label value `3`, displayed in gray. Use this when you know the annotation is a vessel but do not know whether it is an artery or vein.
+- Unknown: label value `3`, displayed in white. Use this when you know the annotation is a vessel but do not know whether it is an artery or vein. (It was grey until it turned out that grey blended over a greyscale IR or B-scan is very nearly invisible -- and `unknown` is both the default label and the one an honest classifier emits most.)
 
 Only IR annotations are stored separately in the Only IR label mask. They are useful for findings that should be tracked from the IR view but not used as ordinary B-scan vessel mask pixels.
 
-## 7. Zoom and Display Controls
+## 8. Zoom and Display Controls
 
 - Mouse wheel: zoom the B-scan canvas around the pointer.
 - Middle mouse drag: pan the B-scan canvas.
@@ -101,7 +159,7 @@ Only IR annotations are stored separately in the Only IR label mask. They are us
 
 The zoom insets are display aids only. They do not change annotation coordinates or saved masks.
 
-## 8. Navigation and Saving
+## 9. Navigation and Saving
 
 - `Left`: go to the previous B-scan.
 - `Right`: go to the next B-scan.
@@ -112,7 +170,7 @@ The zoom insets are display aids only. They do not change annotation coordinates
 
 Navigation autosaves if the current B-scan has unsaved changes.
 
-## 9. Saved Files
+## 10. Saved Files
 
 For a source image stem `<stem>`, saving writes:
 
@@ -135,7 +193,7 @@ When a full E2E scan is complete, the export directory `Annotations/<E2E name>/`
 
 The completed source `.E2E` is moved to `Done/`.
 
-## 10. Training
+## 11. Training
 
 After you finish annotating the patients in `Dataset/`, train the axial segmentation model:
 
@@ -156,7 +214,7 @@ The model writes checkpoints under `checkpoints_artery_vein/`. The best checkpoi
 
 The existing `checkpoints/` directory is kept for MorphOCT3D-compatible checkpoints. The artery/vein training command does not overwrite `checkpoints/best_model.pth`. If you later decide the new artery/vein model should replace an older checkpoint in another workflow, copy it manually after validation.
 
-## 11. Inference
+## 12. Inference
 
 Run inference on the test set:
 
@@ -180,7 +238,7 @@ For each test B-scan, inference writes:
 - `<stem>_unknown.png`: binary unknown-vessel mask
 - `<stem>_overlay.png`: color overlay for visual review
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 - No file appears in the picker: confirm `.E2E` files are in `Dataset/`, or pass the path directly on the command line.
 - IR panel is missing: the selected input may not be an E2E/IR-Bscan source, or E2E geometry could not be loaded.

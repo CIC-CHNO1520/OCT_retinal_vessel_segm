@@ -52,7 +52,10 @@ ANNOTATIONS_DIR = os.path.join(BASE_DIR, 'Annotations')
 LABELS = {
     'a': {'name': 'artery', 'color': 'red', 'rgb': (230, 40, 40), 'value': 1},
     'v': {'name': 'vein', 'color': 'blue', 'rgb': (40, 90, 240), 'value': 2},
-    'u': {'name': 'unknown', 'color': 'gray', 'rgb': (150, 150, 150), 'value': 3},
+    # White rather than grey: a grey marker on a greyscale B-scan is very hard
+    # to pick out, and `unknown` is the default label, so it is the one drawn
+    # most often.
+    'u': {'name': 'unknown', 'color': 'white', 'rgb': (255, 255, 255), 'value': 3},
 }
 DEFAULT_LABEL = 'u'
 
@@ -141,6 +144,7 @@ class VesselAnnotator:
         # IR+Bscan split state
         self._is_ir_scan = False
         self._ir_img: Image.Image | None = None
+        self._ir_label_mask: Image.Image | None = None
         self._ir_photo: ImageTk.PhotoImage | None = None
         self._ir_cursor_xy: tuple[float, float] | None = None
         self._ir_scan_line: tuple[float, float, float, float] | None = None
@@ -687,6 +691,7 @@ class VesselAnnotator:
         fname = self.images[self.idx]
         self.orig_img, self._ir_img = self._load_training_image_parts(fname)
         self._is_ir_scan = self._ir_img is not None
+        self._ir_label_mask = self._load_ir_label_mask()
         self._ir_photo = None
         self._ir_cursor_xy = None
         self._last_cursor_img_x = None
@@ -720,6 +725,25 @@ class VesselAnnotator:
         self._redraw()
         self._update_status()
         self._update_thumbnails()
+
+    def _load_ir_label_mask(self) -> Image.Image | None:
+        if self._ir_img is None or self._e2e_geo is None:
+            return None
+        try:
+            from ir_vessel_label_gui import ir_output_paths
+            path = ir_output_paths(self._e2e_geo['path'])['label_mask']
+        except Exception:
+            return None
+        if not path.exists():
+            return None
+        try:
+            label = Image.open(path).convert('L')
+            if label.size != self._ir_img.size:
+                label = label.resize(self._ir_img.size, Image.NEAREST)
+            return label
+        except Exception as exc:
+            print(f"Could not load IR label mask from {path}: {exc}")
+            return None
 
     def _fit_to_canvas(self):
         w, h = self.orig_img.size
@@ -902,6 +926,8 @@ class VesselAnnotator:
         img = self._clean_ir_display_image(self._ir_img)
         img = ImageEnhance.Brightness(img).enhance(self.ir_brightness.get())
         img = ImageEnhance.Contrast(img).enhance(self.ir_contrast.get())
+        if self._ir_label_mask is not None:
+            img = self._apply_ir_label_overlay(img, self._ir_label_mask)
         w, h = img.size
         scale = IR_THUMB_W / max(1, w)
         thumb = img.resize((IR_THUMB_W, max(1, int(h * scale))), Image.LANCZOS)
@@ -944,6 +970,25 @@ class VesselAnnotator:
                 width=1,
             )
         return ImageTk.PhotoImage(thumb)
+
+    @staticmethod
+    def _apply_ir_label_overlay(img: Image.Image, label_mask: Image.Image, alpha: float = 0.48) -> Image.Image:
+        try:
+            import numpy as np
+        except Exception:
+            return img
+        base = img.convert('RGB')
+        label = np.asarray(label_mask.convert('L'), dtype=np.uint8)
+        color = np.zeros((label.shape[0], label.shape[1], 3), dtype=np.uint8)
+        color[label == 1] = (230, 40, 40)
+        color[label == 2] = (40, 90, 240)
+        # Grey blended over the greyscale IR at alpha 0.48 came out as very
+        # nearly the IR itself, so unclassified vessels were invisible here.
+        color[label == 3] = (255, 255, 255)
+        color_img = Image.fromarray(color, 'RGB')
+        vessel = Image.fromarray((label > 0).astype(np.uint8) * 255, 'L')
+        blended = Image.blend(base, color_img, alpha)
+        return Image.composite(blended, base, vessel)
 
     @staticmethod
     def _clean_ir_display_image(img: Image.Image) -> Image.Image:
@@ -1184,7 +1229,8 @@ class VesselAnnotator:
             self._refresh_ir_panel()
             self._prev_panel['img'].bind('<Button-1>', lambda _: None)
             self._prev_panel['name'].config(text=f"IR view\n{self.images[self.idx]}")
-            self._prev_panel['mask'].config(text='yellow marker follows B-scan pointer', fg='#777')
+            ir_labels = " | IR artery/vein labels shown" if self._ir_label_mask is not None else ""
+            self._prev_panel['mask'].config(text=f'yellow marker follows B-scan pointer{ir_labels}', fg='#777')
         elif (prev_idx := self._neighbor_idx(-1)) is not None:
             self._ir_photo = None
             self._prev_panel['frame'].config(width=THUMB_W)
@@ -2007,6 +2053,11 @@ def main():
         default=None,
         help="Original Heidelberg .e2e file used for exact IR/B-scan localization.",
     )
+    parser.add_argument(
+        '--skip-ir-label',
+        action='store_true',
+        help="Skip the first-stage IR threshold/artery-vein labeling GUI.",
+    )
     args = parser.parse_args()
 
     image_dir = TRAINING_DIR
@@ -2032,8 +2083,23 @@ def main():
             root.destroy()
             return
         e2e_path = selected
-        root.deiconify()
+    root.destroy()
 
+    if e2e_path is not None and not args.skip_ir_label:
+        try:
+            from ir_vessel_label_gui import run_ir_vessel_label_gui
+            run_ir_vessel_label_gui(e2e_path)
+        except Exception as exc:
+            warn_root = tk.Tk()
+            warn_root.withdraw()
+            messagebox.showwarning(
+                "IR labeling skipped",
+                f"Could not open the IR vessel labeling GUI.\n\n{exc}\n\n"
+                "Continuing to B-scan annotation.",
+            )
+            warn_root.destroy()
+
+    root = tk.Tk()
     total_w = CANVAS_W + IR_THUMB_W + THUMB_W + 30
     screen_w = root.winfo_screenwidth()
     screen_h = root.winfo_screenheight()

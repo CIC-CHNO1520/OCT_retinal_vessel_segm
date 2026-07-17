@@ -46,7 +46,10 @@ CLASS_RGB = {
     0: (0, 0, 0),
     1: (230, 40, 40),
     2: (40, 90, 240),
-    3: (150, 150, 150),
+    # White, matching the GUIs: these colours are blended over a greyscale
+    # B-scan, where grey read as background. Background is masked out of the
+    # overlay rather than drawn, so white is free.
+    3: (255, 255, 255),
 }
 
 

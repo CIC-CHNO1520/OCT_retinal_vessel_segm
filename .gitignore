@@ -8,6 +8,7 @@ Dataset/
 Fundus_IR_dataset_lateral/
 OCT_Dataset_axial/
 Annotations/
+IR_Annotations/
 Done/
 
 # Trained weights, checkpoints, and generated training outputs
@@ -17,6 +18,7 @@ models/
 *.pth
 *.pt
 *.ckpt
+~$*.docx
 
 # Local environments and notebooks
 .venv/
