@@ -68,6 +68,10 @@ LABEL_NAMES = {
     2: "vein",
     3: "unknown",
 }
+# "It is a vessel, but no class has been asserted" -- what the graph emits for
+# anything it could not reach from a seed, and what an honest classifier returns
+# rather than guessing.
+UNKNOWN_LABEL = 3
 
 
 def _e2e_stem(e2e_path: str | os.PathLike[str]) -> str:
@@ -1062,6 +1066,29 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
         pred[seed_keep] = rf_seed_mask[seed_keep]
         pred[manual_erased] = 0
 
+        # Update the classification rather than replace it.
+        #
+        # `pred` calls every vessel it could not reach from a seed `unknown`, so
+        # a straight assignment demotes anything this run did not examine --
+        # including a whole session's work reloaded from disk, where the seeds
+        # only cover the trees you happened to click. Re-running to label one
+        # more tree would quietly unlabel all the others.
+        #
+        # A tree that *does* carry a seed is recomputed in full, so re-seeding
+        # still changes a class, and deliberately seeding `unknown` still clears
+        # one. Only trees this run had nothing to say about keep what they had.
+        previous = label_graph
+        if previous.any():
+            components, _n = ndi_label(candidate)
+            seeded = np.unique(components[seed_keep & candidate])
+            seeded = seeded[seeded != 0]
+            unseeded = candidate & ~np.isin(components, seeded)
+            carry_over = unseeded & (pred == UNKNOWN_LABEL) & (previous > 0)
+            pred[carry_over] = previous[carry_over]
+            stats["carried_over"] = int(carry_over.sum())
+        else:
+            stats["carried_over"] = 0
+
         label_graph = pred
         _set_keep_manual(True)
         state["rf_applied"] = True
@@ -1079,6 +1106,8 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
             )
         if stats["contradictions"]:
             message += f" {stats['contradictions']} topology conflicts - check those crossings."
+        if stats.get("carried_over"):
+            message += f" Kept {stats['carried_over']} px already classified on unseeded trees."
         if stats["unlabelled_components"]:
             message += (
                 f" {stats['unlabelled_components']} vessel tree(s) had no seed and stayed unknown"
@@ -1165,7 +1194,10 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
     ax_btn_disc = fig.add_axes([0.16, 0.068, 0.062, 0.028])
     ax_sl_brush = fig.add_axes([0.61, 0.115, 0.12, 0.025])
     ax_sl_local = fig.add_axes([0.61, 0.075, 0.12, 0.025])
-    ax_labels = fig.add_axes([0.78, 0.095, 0.096, 0.068])
+    # Ends well short of the shortcut box at 0.876. It used to run flush into it,
+    # so the two frames touched and the box drawn second painted over the other's
+    # border. The width here is what the three labels need, not more.
+    ax_labels = fig.add_axes([0.786, 0.098, 0.062, 0.058])
 
     btn_erase_all = Button(ax_btn_erase_all, "Eraser", color="#F2F3F4", hovercolor="#E74C3C")
     btn_erase_manual = Button(ax_btn_erase_manual, "Restore mask", color="#F2F3F4", hovercolor="#F39C12")
