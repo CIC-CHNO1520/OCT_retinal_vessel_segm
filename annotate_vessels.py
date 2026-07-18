@@ -205,9 +205,12 @@ class VesselAnnotator:
         ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
         ttk.Button(actionbar, text="Save Mask (Ctrl+S)", command=self.save_mask).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Button(actionbar, text="Save & Next [Space]", command=self.save_and_next).pack(side=tk.LEFT, padx=2, pady=1)
-        ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
+        # Anchored to the right edge (not left) so it stays on screen even when
+        # the left-packed buttons overflow a narrow window and clip.
         tk.Button(actionbar, text="Save All & Exit (Ctrl+Q)", command=self.save_all_and_exit,
-                  bg='#2e7d32', fg='white', activebackground='#1b5e20', activeforeground='white').pack(side=tk.LEFT, padx=2, pady=1)
+                  bg='#2e7d32', fg='white', activebackground='#1b5e20', activeforeground='white',
+                  font=('Arial', 10, 'bold')).pack(side=tk.RIGHT, padx=(6, 4), pady=1)
+        ttk.Separator(actionbar, orient='vertical').pack(side=tk.RIGHT, fill='y', padx=4)
 
         ttk.Separator(adjustbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
         tk.Label(adjustbar, text="Label:").pack(side=tk.LEFT, padx=2)
