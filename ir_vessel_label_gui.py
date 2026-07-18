@@ -618,7 +618,7 @@ def _gui_keymap():
             mpl.rcParams[name] = value
 
 
-def run_ir_vessel_label_gui(e2e_path: str) -> bool:
+def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     import matplotlib
     # The macosx backend defers *every* canvas redraw until the current mouse
     # drag ends, so a stroke and the zoom insets only appear on release -- no
@@ -648,8 +648,11 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
     # made all ~50k vessel pixels a manual override, which pinned the mask open so
     # `Threshold` could only ever add; loading it as `rf_seed_mask` made every one
     # of them a seed, which left `A/V apply` nothing to propagate.
+    # `restart` (chosen up front for the whole E2E) opens this stage unlabelled:
+    # ignore any saved seeds/labels/params/disc so it starts from scratch. The
+    # files on disk are left in place and simply overwritten when you save.
     saved_params: dict = {}
-    if paths["metadata"].exists():
+    if not restart and paths["metadata"].exists():
         try:
             with open(paths["metadata"], encoding="utf-8") as f:
                 saved_params = json.load(f).get("params", {}) or {}
@@ -661,8 +664,8 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
     except (TypeError, ValueError):
         init_threshold, init_min_size = DEFAULT_THRESHOLD, DEFAULT_MIN_SIZE
 
-    saved_label = _load_u8(paths["label_mask"])
-    saved_seeds = _load_u8(paths["seed_mask"])
+    saved_label = None if restart else _load_u8(paths["label_mask"])
+    saved_seeds = None if restart else _load_u8(paths["seed_mask"])
 
     label_manual = np.zeros(ir.shape, dtype=np.uint8)
     rf_seed_mask = np.zeros(ir.shape, dtype=np.uint8)
@@ -700,7 +703,7 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
     # `manual_erased` because it is a statement about anatomy, not a correction,
     # and it survives `Restore mask`.
     disc_mask = np.zeros(ir.shape, dtype=bool)
-    if paths["disc_mask"].exists():
+    if not restart and paths["disc_mask"].exists():
         loaded_disc = Image.open(paths["disc_mask"]).convert("L")
         if loaded_disc.size != (ir.shape[1], ir.shape[0]):
             loaded_disc = loaded_disc.resize((ir.shape[1], ir.shape[0]), Image.NEAREST)

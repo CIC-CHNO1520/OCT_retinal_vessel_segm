@@ -25,6 +25,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from PIL import Image, ImageDraw, ImageTk, ImageEnhance
 import argparse
+import glob
 import json
 import os
 import re
@@ -77,11 +78,36 @@ def _labels_metadata() -> dict:
     return meta
 
 
+def _e2e_prior_annotation_counts(e2e_path: str) -> tuple[bool, int]:
+    """(ir_annotated, n_bscans_annotated) for an E2E, read from disk.
+
+    Used before either GUI opens to decide reuse vs restart. IR is annotated if
+    its label mask exists; B-scan count is the saved label masks named for this
+    E2E's stem (excluding the legacy only-IR files).
+    """
+    ir_annotated = False
+    try:
+        from ir_vessel_label_gui import ir_output_paths
+        ir_annotated = ir_output_paths(e2e_path)['label_mask'].exists()
+    except Exception:
+        ir_annotated = False
+    stem = os.path.splitext(os.path.basename(e2e_path))[0]
+    n_bscans = sum(
+        1 for p in glob.glob(os.path.join(MASK_DIR, f'{stem}_bscan_*_label_mask.png'))
+        if not p.endswith('_only_ir_label_mask.png')
+    )
+    return ir_annotated, n_bscans
+
+
 class VesselAnnotator:
-    def __init__(self, root: tk.Tk, image_dir: str, e2e_path: str | None = None):
+    def __init__(self, root: tk.Tk, image_dir: str, e2e_path: str | None = None,
+                 restart_all: bool = False):
         self.root = root
         self.root.title("OCT Retinal Vessel Annotator")
         self.image_dir = image_dir
+        # Reuse/restart is decided once up front in main() (right after the E2E
+        # is chosen), so this GUI no longer prompts; it just honours the flag.
+        self._restart_all = bool(restart_all)
         self.mask_dir = MASK_DIR
         os.makedirs(self.mask_dir, exist_ok=True)
         os.makedirs(ANNOTATED_BSCAN_DIR, exist_ok=True)
@@ -170,11 +196,6 @@ class VesselAnnotator:
         self._last_cursor_img_x: float | None = None
 
         self._build_ui()
-        # Ask once, up front, whether to reuse or restart this E2E's annotations
-        # (fires if the IR view or any B-scan was already annotated). Must run
-        # before the first _load_image so restart opens every scan blank.
-        self._restart_all = False
-        self._prompt_reuse_or_restart_for_e2e()
         self._load_image()
 
     # ================================================================ UI ===
@@ -612,71 +633,6 @@ class VesselAnnotator:
         if label is None:
             return None
         return label.point(lambda v: 255 if v else 0).convert('L')
-
-    def _e2e_prior_annotation_summary(self) -> tuple[bool, int]:
-        """(ir_annotated, n_bscans_annotated) for the current E2E / scan set."""
-        n_bscans = sum(1 for i in range(len(self.images)) if self._has_saved_mask(i))
-        ir_annotated = False
-        if self._e2e_geo is not None:
-            try:
-                from ir_vessel_label_gui import ir_output_paths
-                ir_annotated = ir_output_paths(self._e2e_geo['path'])['label_mask'].exists()
-            except Exception:
-                ir_annotated = False
-        return ir_annotated, n_bscans
-
-    def _prompt_reuse_or_restart_for_e2e(self):
-        """If this E2E was already annotated (IR view or any B-scan), ask once
-        whether to reuse the existing annotations or restart.
-
-        Restart is non-destructive up front: it sets a session flag so every
-        B-scan opens blank and its saved annotation is replaced only when that
-        scan is next saved. The IR label mask is produced by a separate stage
-        and is left untouched.
-        """
-        ir_annotated, n_bscans = self._e2e_prior_annotation_summary()
-        if not (ir_annotated or n_bscans):
-            return
-
-        parts = []
-        if ir_annotated:
-            parts.append("the IR/en-face view")
-        if n_bscans:
-            parts.append(f"{n_bscans} B-scan(s)")
-        what = " and ".join(parts)
-
-        # A modal raised from __init__ (before the main loop) or over the
-        # fullscreen window otherwise opens behind it and is never seen, so pull
-        # the window to the front first.
-        self._raise_window_to_front()
-        keep = messagebox.askyesno(
-            "Previous annotations found",
-            f"This scan set was already annotated ({what}).\n\n"
-            "Reuse the existing annotations?\n\n"
-            "Yes = keep them and edit as needed.\n"
-            "No = restart: every B-scan opens blank, and its old annotation is "
-            "replaced when you save that scan.",
-            default=messagebox.YES,
-            parent=self.root,
-        )
-        self._release_topmost()
-        self._restart_all = not keep
-
-    def _raise_window_to_front(self):
-        try:
-            self.root.update_idletasks()
-            self.root.deiconify()
-            self.root.lift()
-            self.root.attributes('-topmost', True)
-            self.root.update()
-        except tk.TclError:
-            pass
-
-    def _release_topmost(self):
-        try:
-            self.root.attributes('-topmost', False)
-        except tk.TclError:
-            pass
 
     def _ellipses_for_first_load(self, fname: str) -> list[dict]:
         """Ellipses to show when a scan is opened for the first time this session.
@@ -2246,8 +2202,8 @@ def main():
             image_dir = path
 
     root = tk.Tk()
+    root.withdraw()
     if e2e_path is None:
-        root.withdraw()
         selected = filedialog.askopenfilename(
             title="Select OCT scan to annotate",
             initialdir=DATASET_DIR if os.path.isdir(DATASET_DIR) else BASE_DIR,
@@ -2260,12 +2216,42 @@ def main():
             root.destroy()
             return
         e2e_path = selected
+
+    # Decide reuse vs restart once, right after the E2E is chosen, so the choice
+    # governs both stages (IR labeling and B-scan annotation) instead of a dialog
+    # appearing between the two GUIs.
+    restart = False
+    if e2e_path is not None:
+        ir_prior, n_bscans = _e2e_prior_annotation_counts(e2e_path)
+        if ir_prior or n_bscans:
+            parts = []
+            if ir_prior:
+                parts.append("the IR/en-face view")
+            if n_bscans:
+                parts.append(f"{n_bscans} B-scan(s)")
+            what = " and ".join(parts)
+            root.deiconify()
+            root.lift()
+            root.attributes('-topmost', True)
+            root.update()
+            reuse = messagebox.askyesno(
+                "Previous annotations found",
+                f"This scan set was already annotated ({what}).\n\n"
+                "Reuse the existing annotations?\n\n"
+                "Yes = keep them and edit as needed.\n"
+                "No = restart from scratch: the IR stage opens unlabelled and "
+                "every B-scan opens blank (old masks are replaced as you re-save).",
+                default=messagebox.YES,
+                parent=root,
+            )
+            root.attributes('-topmost', False)
+            restart = not reuse
     root.destroy()
 
     if e2e_path is not None and not args.skip_ir_label:
         try:
             from ir_vessel_label_gui import run_ir_vessel_label_gui
-            run_ir_vessel_label_gui(e2e_path)
+            run_ir_vessel_label_gui(e2e_path, restart=restart)
         except Exception as exc:
             warn_root = tk.Tk()
             warn_root.withdraw()
@@ -2283,7 +2269,7 @@ def main():
     root.geometry(f"{max(total_w, screen_w)}x{max(CANVAS_H + 120, screen_h)}+0+0")
     root.resizable(True, True)
     root.attributes('-fullscreen', True)
-    VesselAnnotator(root, image_dir, e2e_path=e2e_path)
+    VesselAnnotator(root, image_dir, e2e_path=e2e_path, restart_all=restart)
     root.mainloop()
 
 
