@@ -59,6 +59,23 @@ LABELS = {
 }
 DEFAULT_LABEL = 'u'
 
+# Vessels the annotator flagged as visible only in the IR/en-face view (not
+# resolvable in the B-scan) are written into the single label mask with their
+# class value shifted by this offset, so they stay separable from their
+# B-scan-visible counterparts: artery->4, vein->5, unknown->6.
+ONLY_IR_LABEL_OFFSET = 3
+
+
+def _labels_metadata() -> dict:
+    """Class-value legend for the saved label mask, including only-IR variants."""
+    meta = {k: {'name': v['name'], 'value': v['value']} for k, v in LABELS.items()}
+    for k, v in LABELS.items():
+        meta[f'{k}_only_ir'] = {
+            'name': f"{v['name']} (only IR)",
+            'value': v['value'] + ONLY_IR_LABEL_OFFSET,
+        }
+    return meta
+
 
 class VesselAnnotator:
     def __init__(self, root: tk.Tk, image_dir: str, e2e_path: str | None = None):
@@ -433,17 +450,19 @@ class VesselAnnotator:
     def _image_path_for_name(self, fname: str) -> str:
         return os.path.join(self.image_dir, fname)
 
-    def _mask_path_for_fname(self, fname: str) -> str:
-        stem = os.path.splitext(os.path.basename(fname))[0]
-        return os.path.join(self.mask_dir, f'{stem}_mask.png')
-
     def _label_mask_path_for_fname(self, fname: str) -> str:
         stem = os.path.splitext(os.path.basename(fname))[0]
         return os.path.join(self.mask_dir, f'{stem}_label_mask.png')
 
-    def _only_ir_label_mask_path_for_fname(self, fname: str) -> str:
+    def _obsolete_mask_paths_for_fname(self, fname: str) -> list[str]:
+        """Files an older save wrote that we no longer keep: the binary mask and
+        the separate only-IR label mask. Removed on save so the folder holds
+        just the single merged label mask."""
         stem = os.path.splitext(os.path.basename(fname))[0]
-        return os.path.join(self.mask_dir, f'{stem}_only_ir_label_mask.png')
+        return [
+            os.path.join(self.mask_dir, f'{stem}_mask.png'),
+            os.path.join(self.mask_dir, f'{stem}_only_ir_label_mask.png'),
+        ]
 
     def _annotation_path_for_fname(self, fname: str) -> str:
         stem = os.path.splitext(os.path.basename(fname))[0]
@@ -454,7 +473,7 @@ class VesselAnnotator:
         return os.path.join(ANNOTATED_BSCAN_DIR, f'{stem}.png')
 
     def _has_saved_mask(self, img_idx: int) -> bool:
-        return os.path.exists(self._mask_path_for_fname(self.images[img_idx]))
+        return os.path.exists(self._label_mask_path_for_fname(self.images[img_idx]))
 
     def _find_unannotated_from(self, start_idx: int, step: int) -> int | None:
         i = start_idx + step
@@ -565,6 +584,19 @@ class VesselAnnotator:
             return mask.crop((mask.size[0] - target_size[0], 0, mask.size[0], target_size[1]))
         return mask.resize(target_size, Image.NEAREST)
 
+    def _load_binary_mask_for_fname(self, fname: str, target_size: tuple[int, int]) -> Image.Image | None:
+        """Binary 0/255 vessel footprint for a saved scan, from its label mask.
+
+        The label mask holds class values (1..6); callers that use it as a
+        compositing mask need a plain 0/255 image, so any labelled pixel becomes
+        255. This is the single source of truth now that the binary mask.png is
+        no longer written.
+        """
+        label = self._load_mask_image(self._label_mask_path_for_fname(fname), target_size)
+        if label is None:
+            return None
+        return label.point(lambda v: 255 if v else 0).convert('L')
+
     def _load_annotation_json(self, fname: str) -> list[dict]:
         path = self._annotation_path_for_fname(fname)
         if not os.path.exists(path):
@@ -577,29 +609,32 @@ class VesselAnnotator:
             print(f"Could not load annotations from {path}: {exc}")
             return []
 
-    def _build_label_masks_for_annotations(
+    def _build_label_mask_for_annotations(
         self,
         size: tuple[int, int],
         annotations: list[dict],
-    ) -> tuple[Image.Image, Image.Image, Image.Image]:
-        binary_mask = Image.new('L', size, 0)
+    ) -> Image.Image:
+        """One label mask holding every vessel, B-scan-visible and only-IR alike.
+
+        B-scan vessels keep their class value (artery=1, vein=2, unknown=3);
+        only-IR vessels are shifted by ONLY_IR_LABEL_OFFSET (->4/5/6) so the two
+        stay distinguishable in a single file. B-scan vessels are drawn last so
+        that where the two overlap the resolvable B-scan label wins.
+        """
         label_mask = Image.new('L', size, 0)
-        only_ir_label_mask = Image.new('L', size, 0)
-        binary_draw = ImageDraw.Draw(binary_mask)
-        label_draw = ImageDraw.Draw(label_mask)
-        only_ir_draw = ImageDraw.Draw(only_ir_label_mask)
+        draw = ImageDraw.Draw(label_mask)
 
-        for ann in annotations:
-            normalized = self._normalize_ellipse(ann)
-            bbox = normalized['bbox']
-            value = LABELS[normalized['label']]['value']
-            if normalized['only_ir']:
-                only_ir_draw.ellipse(bbox, fill=value)
-            else:
-                binary_draw.ellipse(bbox, fill=255)
-                label_draw.ellipse(bbox, fill=value)
+        for only_ir_pass in (True, False):
+            for ann in annotations:
+                normalized = self._normalize_ellipse(ann)
+                if bool(normalized['only_ir']) != only_ir_pass:
+                    continue
+                value = LABELS[normalized['label']]['value']
+                if normalized['only_ir']:
+                    value += ONLY_IR_LABEL_OFFSET
+                draw.ellipse(normalized['bbox'], fill=value)
 
-        return binary_mask, label_mask, only_ir_label_mask
+        return label_mask
 
     @staticmethod
     def _rle_encode_mask(mask: Image.Image) -> dict:
@@ -718,8 +753,7 @@ class VesselAnnotator:
         self.show_overlay = True
         self._unsaved = False
 
-        mask_path = self._mask_path_for_fname(fname)
-        self.existing_mask = self._load_mask_image(mask_path, self.orig_img.size)
+        self.existing_mask = self._load_binary_mask_for_fname(fname, self.orig_img.size)
         self._replace_existing_mask = False
         if self.idx in self._ellipse_history:
             self.ellipses = [self._normalize_ellipse(ann) for ann in self._ellipse_history[self.idx]]
@@ -907,8 +941,7 @@ class VesselAnnotator:
         gray, _ir = self._load_training_image_parts(fname)
         img = gray.convert('RGB')
 
-        mask_path = self._mask_path_for_fname(fname)
-        mask = self._load_mask_image(mask_path, img.size)
+        mask = self._load_binary_mask_for_fname(fname, img.size)
         if mask is not None:
             red = Image.new('RGB', img.size, (220, 60, 60))
             img = Image.composite(red, img, mask)
@@ -1889,43 +1922,38 @@ class VesselAnnotator:
         fname = self.images[self.idx]
         iw, ih = self.orig_img.size
 
-        if self.existing_mask is not None and not self._replace_existing_mask:
-            mask = self.existing_mask.copy()
-        else:
-            mask = Image.new('L', (iw, ih), 0)
-
         normalized = [self._normalize_ellipse(ann) for ann in self.ellipses]
-        new_binary_mask, label_mask, only_ir_label_mask = self._build_label_masks_for_annotations((iw, ih), normalized)
-        if self.existing_mask is not None and not self._replace_existing_mask:
-            mask = Image.composite(Image.new('L', (iw, ih), 255), mask, new_binary_mask)
-        else:
-            mask = new_binary_mask
+        label_mask = self._build_label_mask_for_annotations((iw, ih), normalized)
 
-        mask_path = self._mask_path_for_fname(fname)
         label_mask_path = self._label_mask_path_for_fname(fname)
-        only_ir_label_mask_path = self._only_ir_label_mask_path_for_fname(fname)
         annotation_path = self._annotation_path_for_fname(fname)
-        mask.save(mask_path)
         label_mask.save(label_mask_path)
-        only_ir_label_mask.save(only_ir_label_mask_path)
+        # Only the merged label mask is kept now; drop any binary/only-IR files a
+        # previous save left behind so the folder does not carry stale masks.
+        for stale in self._obsolete_mask_paths_for_fname(fname):
+            try:
+                if os.path.exists(stale):
+                    os.remove(stale)
+            except OSError:
+                pass
         with open(annotation_path, 'w', encoding='utf-8') as f:
             json.dump(
                 {
-                    'labels': {k: {'name': v['name'], 'value': v['value']} for k, v in LABELS.items()},
+                    'labels': _labels_metadata(),
                     'ellipses': normalized,
                 },
                 f,
                 indent=2,
             )
         bscan_path = self._export_current_annotated_bscan()
-        self.existing_mask = mask.copy()
+        self.existing_mask = label_mask.point(lambda v: 255 if v else 0).convert('L')
         self.ellipses = normalized
         self._replace_existing_mask = False
         self._unsaved = False
-        self.info_var.set(f"Saved mask → {mask_path} | labels → {label_mask_path} | B-scan → {bscan_path}")
+        self.info_var.set(f"Saved labels → {label_mask_path} | B-scan → {bscan_path}")
         self._update_status()
         self._move_e2e_to_done_if_complete()
-        return mask_path
+        return label_mask_path
 
     def _autosave_if_needed(self):
         if self._unsaved:
@@ -1954,7 +1982,7 @@ class VesselAnnotator:
 
         manifest = {
             'source_e2e': os.path.abspath(e2e_path),
-            'labels': {k: {'name': v['name'], 'value': v['value']} for k, v in LABELS.items()},
+            'labels': _labels_metadata(),
             'scans': [],
         }
 
@@ -1962,7 +1990,7 @@ class VesselAnnotator:
             bscan_img, _ir_img = self._load_training_image_parts(fname)
             annotations = self._load_annotation_json(fname)
             annotations = [self._normalize_ellipse(ann) for ann in annotations]
-            binary_mask, label_mask, only_ir_label_mask = self._build_label_masks_for_annotations(
+            label_mask = self._build_label_mask_for_annotations(
                 bscan_img.size,
                 annotations,
             )
@@ -1982,11 +2010,9 @@ class VesselAnnotator:
                 'source_image': fname,
                 'scan_index': img_idx,
                 'image_size': {'width': bscan_img.size[0], 'height': bscan_img.size[1]},
-                'labels': {k: {'name': v['name'], 'value': v['value']} for k, v in LABELS.items()},
+                'labels': _labels_metadata(),
                 'ellipses': annotations,
-                'binary_mask_rle': self._rle_encode_mask(binary_mask),
                 'label_mask_rle': self._rle_encode_mask(label_mask),
-                'only_ir_label_mask_rle': self._rle_encode_mask(only_ir_label_mask),
             }
             with open(mask_json_path, 'w', encoding='utf-8') as f:
                 json.dump(mask_payload, f, indent=2)

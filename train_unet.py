@@ -35,12 +35,18 @@ os.makedirs(CKPT_DIR, exist_ok=True)
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp'}
 IR_SPLIT_W = 496
 IR_CROP_BOTTOM = 100
-NUM_CLASSES = 4
+# Classes 1-3 are vessels resolvable in the B-scan; 4-6 are the same classes for
+# vessels visible only in the IR/en-face view (annotator's "only IR" flag). The
+# annotator writes them into one label mask with values shifted by 3.
+NUM_CLASSES = 7
 CLASS_NAMES = {
     0: 'background',
     1: 'artery',
     2: 'vein',
     3: 'unknown',
+    4: 'artery_only_ir',
+    5: 'vein_only_ir',
+    6: 'unknown_only_ir',
 }
 CLASS_RGB = {
     0: (0, 0, 0),
@@ -50,6 +56,11 @@ CLASS_RGB = {
     # B-scan, where grey read as background. Background is masked out of the
     # overlay rather than drawn, so white is free.
     3: (255, 255, 255),
+    # Only-IR variants: dimmer shades of the same hues to read as "same class,
+    # IR-only" in overlays.
+    4: (150, 30, 30),
+    5: (30, 60, 150),
+    6: (150, 150, 150),
 }
 
 
