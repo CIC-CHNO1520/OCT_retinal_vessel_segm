@@ -188,6 +188,9 @@ class VesselAnnotator:
         ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
         ttk.Button(actionbar, text="Save Mask (Ctrl+S)", command=self.save_mask).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Button(actionbar, text="Save & Next [Space]", command=self.save_and_next).pack(side=tk.LEFT, padx=2, pady=1)
+        ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
+        tk.Button(actionbar, text="Save All & Exit (Ctrl+Q)", command=self.save_all_and_exit,
+                  bg='#2e7d32', fg='white', activebackground='#1b5e20', activeforeground='white').pack(side=tk.LEFT, padx=2, pady=1)
 
         ttk.Separator(adjustbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
         tk.Label(adjustbar, text="Label:").pack(side=tk.LEFT, padx=2)
@@ -261,6 +264,7 @@ class VesselAnnotator:
         self.root.bind('<Right>',   lambda _: self.next_image())
         self.root.bind('<Control-z>', lambda _: self.undo())
         self.root.bind('<Control-s>', lambda _: self.save_mask())
+        self.root.bind('<Control-q>', lambda _: self.save_all_and_exit())
         self.root.bind('<space>',   lambda _: self.save_and_next())
         self.root.bind('<t>',       lambda _: self.toggle_overlay())
         self.root.bind('<T>',       lambda _: self.toggle_overlay())
@@ -2037,6 +2041,27 @@ class VesselAnnotator:
     def save_and_next(self):
         self.save_mask()
         self.next_image()
+
+    def save_all_and_exit(self):
+        """Save everything and close the annotator.
+
+        Scans you already navigated away from were autosaved when you left them
+        (`_leave_current`), so the only annotations still in memory are the scan
+        on screen. Flush that one, run the completion export/move if this e2e is
+        now fully annotated, then destroy the window -- which ends the Tk main
+        loop and returns from `main`.
+        """
+        n = len(getattr(self, "images", []) or [])
+        if not messagebox.askokcancel(
+            "Save all and exit",
+            f"Save the current scan and close the annotator?\n\n"
+            f"Scan {self.idx + 1} of {n} will be written; earlier scans were "
+            f"already saved when you moved past them.",
+        ):
+            return
+        self._leave_current()
+        self._move_e2e_to_done_if_complete()
+        self.root.destroy()
 
     def next_image(self):
         self._leave_current()
