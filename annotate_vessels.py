@@ -600,6 +600,33 @@ class VesselAnnotator:
             return None
         return label.point(lambda v: 255 if v else 0).convert('L')
 
+    def _resolve_first_load_annotations(self, fname: str) -> list[dict]:
+        """Ellipses to show when a scan is opened for the first time this session.
+
+        If the scan already has saved annotations, ask whether to keep them or
+        restart from a blank scan. Restart leaves us in the same state as
+        pressing Clear All right after loading: the old annotations are replaced
+        when the scan is next saved. Revisiting a scan already edited this
+        session goes through `_ellipse_history` instead and never asks again.
+        """
+        saved = self._load_annotation_json(fname)
+        if not saved:
+            return saved
+        keep = messagebox.askyesno(
+            "Previous annotations found",
+            f"This scan already has {len(saved)} saved annotation(s).\n\n"
+            "Keep them?\n\n"
+            "Yes = keep and edit them.\n"
+            "No = restart from a blank scan (the old annotations are replaced "
+            "when you next save).",
+            default=messagebox.YES,
+        )
+        if keep:
+            return saved
+        self._replace_existing_mask = True
+        self._unsaved = True
+        return []
+
     def _load_annotation_json(self, fname: str) -> list[dict]:
         path = self._annotation_path_for_fname(fname)
         if not os.path.exists(path):
@@ -761,7 +788,7 @@ class VesselAnnotator:
         if self.idx in self._ellipse_history:
             self.ellipses = [self._normalize_ellipse(ann) for ann in self._ellipse_history[self.idx]]
         else:
-            self.ellipses = self._load_annotation_json(fname)
+            self.ellipses = self._resolve_first_load_annotations(fname)
 
         self._fit_to_canvas()
         self._redraw()
