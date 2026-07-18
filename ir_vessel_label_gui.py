@@ -619,6 +619,14 @@ def _gui_keymap():
 
 
 def run_ir_vessel_label_gui(e2e_path: str) -> bool:
+    import matplotlib
+    # The macosx backend defers *every* canvas redraw until the current mouse
+    # drag ends, so a stroke and the zoom insets only appear on release -- no
+    # amount of draw()/flush_events() during the drag paints intermediate
+    # frames. TkAgg paints on demand and is always available here (the app
+    # already uses tkinter), so force it before pyplot picks a backend.
+    if matplotlib.get_backend().lower() == "macosx":
+        matplotlib.use("TkAgg", force=True)
     import matplotlib.pyplot as plt
     from matplotlib.widgets import Button, CheckButtons, RadioButtons, RangeSlider, Slider
 
@@ -967,15 +975,22 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
         r0, r1, c0, c1, circle = _brush_circle(col, row)
         label = np.uint8(state["paint_label"])
 
-        # Only on the initial click, not on every step of a drag: rebuilding the
-        # mask per pixel would make dragging crawl.
+        # Lower the local threshold around this point and keep whatever vessel
+        # that reveals. Attempted whenever `recover` is set -- including on the
+        # leading point of a drag (see `_mark_seed_line`), so you can trace a
+        # faint vessel by dragging along it. It is deliberately *not* gated on
+        # the clicked pixel being empty: landing on a pixel the global threshold
+        # already caught is exactly when you want to grow into the faint
+        # continuation just past it. `_recover_local_vessel` still returns None
+        # on bare retina, so this cannot invent a vessel out of texture.
         state["recovered_px"] = 0
-        if recover and not _combined_mask()[row, col]:
+        if recover:
             found = _recover_local_vessel(col, row)
             if found is not None:
+                newly = found & ~mask_added
                 mask_added[found] = True
                 manual_erased[found] = False
-                state["recovered_px"] = int(found.sum())
+                state["recovered_px"] = int(newly.sum())
 
         rf_seed_mask[r0:r1, c0:c1][circle] = label
         label_manual[r0:r1, c0:c1][circle] = label
@@ -991,9 +1006,9 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
             state["message"] = "Seeds updated. Press A/V apply to propagate them through the vessel graph."
         preview_dot.set_data([col], [row])
 
-    def _mark_seed_line(a: tuple[int, int] | None, b: tuple[int, int]):
+    def _mark_seed_line(a: tuple[int, int] | None, b: tuple[int, int], recover: bool = True):
         if a is None:
-            _mark_seed_at(*b)
+            _mark_seed_at(*b, recover=recover)
             return
         x0, y0 = a
         x1, y1 = b
@@ -1002,7 +1017,11 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
         for i in range(0, steps + 1, step):
             t = i / steps
             _mark_seed_at(int(round(x0 + (x1 - x0) * t)), int(round(y0 + (y1 - y0) * t)))
-        _mark_seed_at(x1, y1)
+        # Re-threshold once per drag segment, at the leading point only. Running
+        # the local sweep at every interpolated disc would make dragging crawl;
+        # doing it at the segment's end still traces the vessel as the cursor
+        # moves, because `_on_motion` only lays a segment every few pixels.
+        _mark_seed_at(x1, y1, recover=recover)
 
     def _rf_candidate_mask() -> np.ndarray:
         """Vessel mask the A/V graph is built on.
@@ -1343,8 +1362,23 @@ def run_ir_vessel_label_gui(e2e_path: str) -> bool:
         # is the only place that knows the mask (and therefore the insets) just
         # changed, and a stroke that is drawn but never requested for redraw is
         # a stroke you cannot see.
-        fig.canvas.draw_idle()
-        fig.canvas.draw_idle()
+        # `draw_idle` paints only when the event loop next goes idle, and that
+        # never happens mid-drag while motion events keep streaming in -- so the
+        # stroke and zoom insets would appear only on release. During an active
+        # drag, draw synchronously and flush so each segment paints live. Guarded
+        # against re-entry because flushing can itself deliver another motion
+        # event straight back here.
+        if state.get("mouse_pressed") and not state.get("_painting"):
+            state["_painting"] = True
+            try:
+                fig.canvas.draw()
+                fig.canvas.flush_events()
+            except Exception:
+                fig.canvas.draw_idle()
+            finally:
+                state["_painting"] = False
+        else:
+            fig.canvas.draw_idle()
 
     def _zoom_crop(arr: np.ndarray, center: tuple[int, int], half_size: int = 32) -> tuple[np.ndarray, tuple[int, int, int, int]]:
         col, row = center
