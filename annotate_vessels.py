@@ -206,9 +206,13 @@ class VesselAnnotator:
         ttk.Button(actionbar, text="Save & Next [Space]", command=self.save_and_next).pack(side=tk.LEFT, padx=2, pady=1)
         # Anchored to the right edge (not left) so it stays on screen even when
         # the left-packed buttons overflow a narrow window and clip.
+        # macOS Tk ignores `bg`/`activebackground` on tk.Button (native Aqua),
+        # so white-on-green rendered as unreadable white-on-white. Use dark bold
+        # text on the native button instead; `highlightbackground` gives a green
+        # tint where the platform honours it.
         tk.Button(actionbar, text="Save All & Exit (Ctrl+Q)", command=self.save_all_and_exit,
-                  bg='#2e7d32', fg='white', activebackground='#1b5e20', activeforeground='white',
-                  font=('Arial', 10, 'bold')).pack(side=tk.RIGHT, padx=(6, 4), pady=1)
+                  fg='#0b3d0b', activeforeground='#0b3d0b', font=('Arial', 10, 'bold'),
+                  highlightbackground='#2e7d32').pack(side=tk.RIGHT, padx=(6, 4), pady=1)
         ttk.Separator(actionbar, orient='vertical').pack(side=tk.RIGHT, fill='y', padx=4)
 
         ttk.Separator(adjustbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
