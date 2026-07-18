@@ -170,6 +170,11 @@ class VesselAnnotator:
         self._last_cursor_img_x: float | None = None
 
         self._build_ui()
+        # Ask once, up front, whether to reuse or restart this E2E's annotations
+        # (fires if the IR view or any B-scan was already annotated). Must run
+        # before the first _load_image so restart opens every scan blank.
+        self._restart_all = False
+        self._prompt_reuse_or_restart_for_e2e()
         self._load_image()
 
     # ================================================================ UI ===
@@ -608,32 +613,84 @@ class VesselAnnotator:
             return None
         return label.point(lambda v: 255 if v else 0).convert('L')
 
-    def _resolve_first_load_annotations(self, fname: str) -> list[dict]:
-        """Ellipses to show when a scan is opened for the first time this session.
+    def _e2e_prior_annotation_summary(self) -> tuple[bool, int]:
+        """(ir_annotated, n_bscans_annotated) for the current E2E / scan set."""
+        n_bscans = sum(1 for i in range(len(self.images)) if self._has_saved_mask(i))
+        ir_annotated = False
+        if self._e2e_geo is not None:
+            try:
+                from ir_vessel_label_gui import ir_output_paths
+                ir_annotated = ir_output_paths(self._e2e_geo['path'])['label_mask'].exists()
+            except Exception:
+                ir_annotated = False
+        return ir_annotated, n_bscans
 
-        If the scan already has saved annotations, ask whether to keep them or
-        restart from a blank scan. Restart leaves us in the same state as
-        pressing Clear All right after loading: the old annotations are replaced
-        when the scan is next saved. Revisiting a scan already edited this
-        session goes through `_ellipse_history` instead and never asks again.
+    def _prompt_reuse_or_restart_for_e2e(self):
+        """If this E2E was already annotated (IR view or any B-scan), ask once
+        whether to reuse the existing annotations or restart.
+
+        Restart is non-destructive up front: it sets a session flag so every
+        B-scan opens blank and its saved annotation is replaced only when that
+        scan is next saved. The IR label mask is produced by a separate stage
+        and is left untouched.
         """
-        saved = self._load_annotation_json(fname)
-        if not saved:
-            return saved
+        ir_annotated, n_bscans = self._e2e_prior_annotation_summary()
+        if not (ir_annotated or n_bscans):
+            return
+
+        parts = []
+        if ir_annotated:
+            parts.append("the IR/en-face view")
+        if n_bscans:
+            parts.append(f"{n_bscans} B-scan(s)")
+        what = " and ".join(parts)
+
+        # A modal raised from __init__ (before the main loop) or over the
+        # fullscreen window otherwise opens behind it and is never seen, so pull
+        # the window to the front first.
+        self._raise_window_to_front()
         keep = messagebox.askyesno(
             "Previous annotations found",
-            f"This scan already has {len(saved)} saved annotation(s).\n\n"
-            "Keep them?\n\n"
-            "Yes = keep and edit them.\n"
-            "No = restart from a blank scan (the old annotations are replaced "
-            "when you next save).",
+            f"This scan set was already annotated ({what}).\n\n"
+            "Reuse the existing annotations?\n\n"
+            "Yes = keep them and edit as needed.\n"
+            "No = restart: every B-scan opens blank, and its old annotation is "
+            "replaced when you save that scan.",
             default=messagebox.YES,
+            parent=self.root,
         )
-        if keep:
-            return saved
-        self._replace_existing_mask = True
-        self._unsaved = True
-        return []
+        self._release_topmost()
+        self._restart_all = not keep
+
+    def _raise_window_to_front(self):
+        try:
+            self.root.update_idletasks()
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes('-topmost', True)
+            self.root.update()
+        except tk.TclError:
+            pass
+
+    def _release_topmost(self):
+        try:
+            self.root.attributes('-topmost', False)
+        except tk.TclError:
+            pass
+
+    def _ellipses_for_first_load(self, fname: str) -> list[dict]:
+        """Ellipses to show when a scan is opened for the first time this session.
+
+        Honours the E2E-level reuse/restart choice: on restart a scan with saved
+        annotations opens blank (its mask is replaced on next save), same state
+        as Clear All right after loading.
+        """
+        saved = self._load_annotation_json(fname)
+        if self._restart_all and saved:
+            self._replace_existing_mask = True
+            self._unsaved = True
+            return []
+        return saved
 
     def _load_annotation_json(self, fname: str) -> list[dict]:
         path = self._annotation_path_for_fname(fname)
@@ -796,7 +853,7 @@ class VesselAnnotator:
         if self.idx in self._ellipse_history:
             self.ellipses = [self._normalize_ellipse(ann) for ann in self._ellipse_history[self.idx]]
         else:
-            self.ellipses = self._resolve_first_load_annotations(fname)
+            self.ellipses = self._ellipses_for_first_load(fname)
 
         self._fit_to_canvas()
         self._redraw()
