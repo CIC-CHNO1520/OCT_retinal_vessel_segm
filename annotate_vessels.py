@@ -67,6 +67,35 @@ DEFAULT_LABEL = 'u'
 ONLY_IR_LABEL_OFFSET = 3
 
 
+# Display palette for the saved label mask. The stored pixel values stay the
+# class indices (0..6) so training reads them unchanged, but saving as a
+# paletted PNG makes the mask visible in image viewers instead of near-black.
+LABEL_MASK_PALETTE = {
+    0: (0, 0, 0),          # background
+    1: (230, 40, 40),      # artery
+    2: (40, 90, 240),      # vein
+    3: (255, 255, 255),    # unknown
+    4: (150, 30, 30),      # artery, only-IR
+    5: (30, 60, 150),      # vein, only-IR
+    6: (150, 150, 150),    # unknown, only-IR
+}
+
+
+def _to_paletted_label_image(label_mask: Image.Image) -> Image.Image:
+    """Reinterpret an 'L' class-index mask (values 0..6) as a paletted image.
+
+    The index bytes are kept exactly -- np.array(Image.open(...)) still returns
+    0..6 -- but a viewer now shows the palette colour for each class instead of
+    a near-black pixel.
+    """
+    vis = Image.frombytes('P', label_mask.size, label_mask.tobytes())
+    palette = [0] * (256 * 3)
+    for idx, (r, g, b) in LABEL_MASK_PALETTE.items():
+        palette[idx * 3:idx * 3 + 3] = [r, g, b]
+    vis.putpalette(palette)
+    return vis
+
+
 def _labels_metadata() -> dict:
     """Class-value legend for the saved label mask, including only-IR variants."""
     meta = {k: {'name': v['name'], 'value': v['value']} for k, v in LABELS.items()}
@@ -1990,7 +2019,9 @@ class VesselAnnotator:
 
         label_mask_path = self._label_mask_path_for_fname(fname)
         annotation_path = self._annotation_path_for_fname(fname)
-        label_mask.save(label_mask_path)
+        # Saved paletted so it is visible when opened; the stored indices (0..6)
+        # are unchanged, so training and the binary-footprint loader still work.
+        _to_paletted_label_image(label_mask).save(label_mask_path)
         # Only the merged label mask is kept now; drop any binary/only-IR files a
         # previous save left behind so the folder does not carry stale masks.
         for stale in self._obsolete_mask_paths_for_fname(fname):

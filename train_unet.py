@@ -284,7 +284,12 @@ class VesselDataset(Dataset):
     def __getitem__(self, idx: int):
         img_path, mask_path = self.pairs[idx]
         img = Image.open(img_path).convert('L')
-        mask = Image.open(mask_path).convert('L')
+        # No convert('L'): the label mask is a paletted PNG whose pixel *indices*
+        # are the class values (0..6). convert('L') would map through the palette
+        # to luminance and destroy them. np.array on the P (or legacy L) image
+        # yields the indices directly. Augmentations below are all NEAREST, so
+        # the indices survive.
+        mask = Image.open(mask_path)
 
         img, mask = self._augment(img, mask)
 

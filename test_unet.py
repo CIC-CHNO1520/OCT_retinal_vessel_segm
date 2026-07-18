@@ -212,7 +212,11 @@ def run_inference(args):
         for ext in ['.png', '.jpg']:
             gt_path = _label_mask_path(TEST_MASK_DIR, stem, ext)
             if os.path.exists(gt_path):
-                gt_label_pil = Image.open(gt_path).convert('L')
+                # No convert('L'): the label mask is a paletted PNG whose pixel
+                # indices are the class values (0..6). convert('L') would map
+                # them through the palette to luminance; np.array on the P (or
+                # legacy L) image yields the indices directly.
+                gt_label_pil = Image.open(gt_path)
                 gt_label_np = np.array(gt_label_pil.resize(orig_size, Image.NEAREST), dtype=np.uint8)
                 gt_label_np = np.clip(gt_label_np, 0, num_classes - 1)
                 break
