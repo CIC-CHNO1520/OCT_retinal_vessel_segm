@@ -9,8 +9,8 @@ Controls:
   Middle drag         : Pan
   Ctrl+Z              : Undo last ellipse
   Ctrl+S              : Save mask
-  ← / →               : Previous / next B-scan (auto-saves)
-  Space               : Save & next
+  ←                   : Previous B-scan (auto-saves)
+  →                   : Save current B-scan & go to next
   A / V / U           : Set label to artery / vein / unknown
   I                   : Toggle Only IR
   M                   : Toggle modify mode
@@ -258,7 +258,7 @@ class VesselAnnotator:
         ttk.Button(actionbar, text="Copy Prev (Ctrl+P)", command=self.copy_prev_annotation).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
         ttk.Button(actionbar, text="Save Mask (Ctrl+S)", command=self.save_mask).pack(side=tk.LEFT, padx=2, pady=1)
-        ttk.Button(actionbar, text="Save & Next [Space]", command=self.save_and_next).pack(side=tk.LEFT, padx=2, pady=1)
+        ttk.Button(actionbar, text="Save & Next [→]", command=self.save_and_next).pack(side=tk.LEFT, padx=2, pady=1)
         # Anchored to the right edge (not left) so it stays on screen even when
         # the left-packed buttons overflow a narrow window and clip.
         # macOS Tk ignores `bg`/`activebackground` on tk.Button (native Aqua),
@@ -342,11 +342,10 @@ class VesselAnnotator:
         self.canvas.bind('<ButtonRelease-2>',  self._on_pan_end)
 
         self.root.bind('<Left>',    lambda _: self.prev_image())
-        self.root.bind('<Right>',   lambda _: self.next_image())
+        self.root.bind('<Right>',   lambda _: self.save_and_next())
         self.root.bind('<Control-z>', lambda _: self.undo())
         self.root.bind('<Control-s>', lambda _: self.save_mask())
         self.root.bind('<Control-q>', lambda _: self.save_all_and_exit())
-        self.root.bind('<space>',   lambda _: self.save_and_next())
         self.root.bind('<t>',       lambda _: self.toggle_overlay())
         self.root.bind('<T>',       lambda _: self.toggle_overlay())
         self.root.bind('<p>',       lambda _: self.toggle_ir_zoom_overlay())

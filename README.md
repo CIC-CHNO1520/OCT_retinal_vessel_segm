@@ -132,7 +132,8 @@ By default, this writes to `checkpoints_artery_vein/best_model_multiclass.pth`. 
 
 ## Annotation Shortcuts
 
-- `Left` / `Right`: previous / next B-scan.
+- `Left`: previous B-scan (auto-saves the current one if changed).
+- `Right`: save the current B-scan and go to the next.
 - `A`, `V`, `U`: set artery, vein, or unknown label for the new or selected ellipse.
 - `I`: toggle Only IR for the new or selected ellipse.
 - `M`: toggle Modify mode.
@@ -143,7 +144,6 @@ By default, this writes to `checkpoints_artery_vein/best_model_multiclass.pth`. 
 - `Ctrl+P`: copy annotations from the previous scan.
 - `Ctrl+Z`: undo the last ellipse.
 - `Ctrl+S`: save the current mask.
-- `Space`: save and go to the next B-scan.
 - `Escape`: leave fullscreen.
 
 ## Generated Annotation Files

@@ -114,7 +114,7 @@ The status bar shows the current scan index, mask state, unsaved state, selected
 5. Toggle `P` if you need a magnified view of the IR panel.
 6. Toggle `Q` if you need a magnified view of the annotation canvas.
 7. Press `M` to enter Modify mode when an ellipse needs adjustment.
-8. Press `Ctrl+S` to save, or `Space` to save and advance to the next B-scan.
+8. Press `Ctrl+S` to save, or `→` (Right arrow) to save and advance to the next B-scan.
 9. Continue until every B-scan in the E2E has been saved.
 
 When all B-scans are complete, the tool exports the completed annotation package and moves the original E2E file to `Done/`.
@@ -161,9 +161,8 @@ The zoom insets are display aids only. They do not change annotation coordinates
 
 ## 9. Navigation and Saving
 
-- `Left`: go to the previous B-scan.
-- `Right`: go to the next B-scan.
-- `Space`: save the current B-scan and go to the next one.
+- `Left`: go to the previous B-scan (autosaves the current one if changed).
+- `Right`: save the current B-scan and go to the next one.
 - `Ctrl+S`: save without advancing.
 - `Ctrl+Z`: undo the most recent ellipse.
 - `Ctrl+P`: copy annotations from the previous scan into the current scan.
