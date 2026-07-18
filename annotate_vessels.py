@@ -112,6 +112,7 @@ class VesselAnnotator:
 
         # Draw-new state
         self._drag_start_canvas = None
+        self._drag_current_canvas = None
         self._drag_item: int | None = None
 
         # Move-existing state
@@ -1345,12 +1346,28 @@ class VesselAnnotator:
 
     def _annotation_zoom_source_image(self) -> Image.Image:
         img = self._get_display_image()
+        draw = ImageDraw.Draw(img)
         if self.show_overlay and self.ellipses:
-            draw = ImageDraw.Draw(img)
             for ann in self.ellipses:
                 bbox = self._ellipse_bbox(ann)
                 color = self._ellipse_rgb(ann)
                 if self._ellipse_only_ir(ann):
+                    self._draw_dashed_ellipse(draw, bbox, color, width=3)
+                else:
+                    draw.ellipse(bbox, outline=color, width=3)
+        # The ellipse currently being dragged out lives only as a temporary
+        # canvas item and has not entered `self.ellipses` yet, so without this
+        # the zoom inset shows every committed vessel except the one you are
+        # drawing right now -- exactly the vessel you are looking at the inset to
+        # place. Draw it from the live drag box, in the same class colour and
+        # dash style the committed ellipse will take.
+        if self._drag_item and self._drag_start_canvas and self._drag_current_canvas:
+            x0, y0 = self._canvas_to_img(*self._drag_start_canvas)
+            x1, y1 = self._canvas_to_img(*self._drag_current_canvas)
+            bbox = (int(min(x0, x1)), int(min(y0, y1)), int(max(x0, x1)), int(max(y0, y1)))
+            if bbox[2] - bbox[0] >= 1 and bbox[3] - bbox[1] >= 1:
+                color = LABELS[self.current_label.get()]['rgb']
+                if self.only_ir.get():
                     self._draw_dashed_ellipse(draw, bbox, color, width=3)
                 else:
                     draw.ellipse(bbox, outline=color, width=3)
@@ -1622,6 +1639,7 @@ class VesselAnnotator:
         elif self._drag_item and self._drag_start_canvas:
             x0, y0 = self._drag_start_canvas
             self.canvas.coords(self._drag_item, x0, y0, event.x, event.y)
+            self._drag_current_canvas = (event.x, event.y)
         self._update_annotation_zoom_from_canvas(event.x, event.y)
         self._update_ir_cursor_from_canvas(event.x, event.y)
 
@@ -1654,6 +1672,7 @@ class VesselAnnotator:
         if self._drag_item:
             self.canvas.delete(self._drag_item)
             self._drag_item = None
+        self._drag_current_canvas = None
 
         if not self._drag_start_canvas:
             return
