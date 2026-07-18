@@ -628,7 +628,7 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     if matplotlib.get_backend().lower() == "macosx":
         matplotlib.use("TkAgg", force=True)
     import matplotlib.pyplot as plt
-    from matplotlib.widgets import Button, CheckButtons, RadioButtons, RangeSlider, Slider
+    from matplotlib.widgets import Button, RadioButtons, RangeSlider, Slider
 
     ir = load_ir_from_e2e(e2e_path)
     prob = dark_vessel_probability(ir)
@@ -718,7 +718,10 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
         "zoom_mask": False,
         "last_mouse_xy": None,
         "paint_label": 1,
-        "keep_manual": bool(label_manual.any()),
+        # Manual corrections are always applied now that the toggle is gone;
+        # with no manual edits the arrays are empty, so this has no effect until
+        # you actually draw or mark a seed.
+        "keep_manual": True,
         "brush_size": 15,
         "local_radius": 80,
         "snap_radius": 14,
@@ -858,11 +861,7 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             undo_stack.pop(0)
 
     def _set_keep_manual(active: bool = True):
-        if state["keep_manual"] == active:
-            return
         state["keep_manual"] = active
-        if chk_keep.get_status()[0] != active:
-            chk_keep.set_active(0)
 
     def _brush_circle(col: int, row: int, radius: int | None = None):
         h, w = ir.shape
@@ -1239,10 +1238,6 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     for txt in label_radio.labels:
         txt.set_fontsize(7)
 
-    ax_chk = fig.add_axes([0.53, 0.025, 0.256, 0.056])
-    chk_keep = CheckButtons(ax_chk, ["Keep manual corrections"], [state["keep_manual"]])
-    for txt in chk_keep.labels:
-        txt.set_fontsize(8)
     ax_btn_skip = fig.add_axes([0.31, 0.03, 0.072, 0.032])
     btn_skip = Button(ax_btn_skip, "Skip", color="#ECEFF1", hovercolor="#CFD8DC")
     ax_btn_confirm = fig.add_axes([0.40, 0.03, 0.072, 0.032])
@@ -1526,12 +1521,6 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
         state["paint_label"] = {"Artery": 1, "Vein": 2, "Unknown": 3}[label]
 
     label_radio.on_clicked(_on_label)
-
-    def _on_keep(_label):
-        state["keep_manual"] = chk_keep.get_status()[0]
-        _refresh_mask()
-
-    chk_keep.on_clicked(_on_keep)
 
     def _free_brush(col: int, row: int):
         r0, r1, c0, c1, circle = _brush_circle(col, row)
