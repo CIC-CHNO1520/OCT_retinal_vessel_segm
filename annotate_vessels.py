@@ -198,9 +198,8 @@ class VesselAnnotator:
                        selectcolor='#c3a7ff', command=self._on_modify_mode_changed).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Button(actionbar, text="Delete selected", command=self.delete_selected_ellipse).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
-        ttk.Button(actionbar, text="Toggle Overlay (T)", command=self.toggle_overlay).pack(side=tk.LEFT, padx=2, pady=1)
-        ttk.Button(actionbar, text="IR Zoom (P)", command=self.toggle_ir_zoom_overlay).pack(side=tk.LEFT, padx=2, pady=1)
-        ttk.Button(actionbar, text="Ann Zoom (Q)", command=self.toggle_annotation_zoom_overlay).pack(side=tk.LEFT, padx=2, pady=1)
+        # Toggle Overlay (T), IR Zoom (P) and Ann Zoom (Q) are keyboard-only now
+        # to free up toolbar room; the Help box by the sliders documents them.
         ttk.Button(actionbar, text="Copy Prev (Ctrl+P)", command=self.copy_prev_annotation).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
         ttk.Button(actionbar, text="Save Mask (Ctrl+S)", command=self.save_mask).pack(side=tk.LEFT, padx=2, pady=1)
@@ -240,6 +239,9 @@ class VesselAnnotator:
         tk.Label(adjustbar, text="IR Contrast:").pack(side=tk.LEFT, padx=2)
         tk.Scale(adjustbar, variable=self.ir_contrast, from_=0.3, to=3.0, resolution=0.1,
                  orient=tk.HORIZONTAL, length=130, command=lambda _: self._refresh_ir_panel()).pack(side=tk.LEFT)
+        ttk.Separator(adjustbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
+        tk.Button(adjustbar, text="Help (?)", command=self.show_shortcut_help,
+                  bg='#e3f2fd', activebackground='#bbdefb').pack(side=tk.LEFT, padx=4, pady=1)
 
         self.status_var = tk.StringVar(value="Loading...")
         tk.Label(actionbar, textvariable=self.status_var, anchor='e').pack(side=tk.RIGHT, padx=8)
@@ -294,6 +296,8 @@ class VesselAnnotator:
         self.root.bind('<Q>',       lambda _: self.toggle_annotation_zoom_overlay())
         self.root.bind('<Control-p>', lambda _: self.copy_prev_annotation())
         self.root.bind('<Control-P>', lambda _: self.copy_prev_annotation())
+        self.root.bind('<question>', lambda _: self.show_shortcut_help())
+        self.root.bind('<F1>',      lambda _: self.show_shortcut_help())
         self.root.bind('<Escape>',  lambda _: self.root.attributes('-fullscreen', False))
         self.root.bind('<a>',       lambda _: self._set_current_label('a'))
         self.root.bind('<A>',       lambda _: self._set_current_label('a'))
@@ -1890,6 +1894,18 @@ class VesselAnnotator:
         self._redraw()
         self._update_status()
         self.info_var.set(f"Deleted ellipse #{removed_idx + 1}.")
+
+    def show_shortcut_help(self):
+        messagebox.showinfo(
+            "View shortcuts",
+            "These three views are toggled from the keyboard:\n\n"
+            "T  —  Toggle the vessel overlay on the B-scan on/off.\n\n"
+            "P  —  Toggle the zoomed IR inset. When on, it follows the\n"
+            "        cursor and magnifies the IR/en-face view.\n\n"
+            "Q  —  Toggle the zoomed annotation inset. When on, it follows\n"
+            "        the cursor and magnifies the B-scan with your\n"
+            "        annotations, including the ellipse you are drawing.",
+        )
 
     def toggle_overlay(self):
         if self._overlay_mask_for_display() is None:
