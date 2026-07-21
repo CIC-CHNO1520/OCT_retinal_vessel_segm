@@ -52,7 +52,7 @@ Open the annotation GUI:
 python annotate_vessels.py
 ```
 
-This opens a first-stage IR vessel labeling window before the B-scan annotation window. It shows synchronized IR image, vessel probability, and vessel mask panels with `IR contrast`, `Threshold`, `Min size`, `Mark seed`, `A/V apply`, `Erase all`, `Erase manual correction`, `Optic disc`, `Brush`, `Keep manual corrections`, and `Confirm` controls. A `Shortcuts` box in the lower right lists every key binding; `↑`/`↓` resize the brush and eraser without leaving the vessel you are working on. Select artery, vein, or unknown, then mark vessel seed points or short dragged segments on the IR image, probability panel, or vessel mask. Press `A/V apply` or `R` to classify the whole vessel tree from those seeds. The candidate mask bridges close paired edges from hollow-looking vessels before skeletonization.
+This opens a first-stage IR vessel labeling window before the B-scan annotation window. It shows synchronized IR image, vessel probability, and vessel mask panels with `IR contrast`, `Threshold`, `Min size`, `Mark seed`, `A/V apply`, `Erase all`, `Erase manual correction`, `Optic disc`, `Brush`, `Keep manual corrections`, and `Confirm` controls. A `Shortcuts` box in the lower right lists every key binding; `↑`/`↓` resize the brush and eraser without leaving the vessel you are working on. Select artery, vein, or unknown, then left-click or drag to mark vessel seeds on the IR image, probability panel, or vessel mask; right-click a seed to remove it without erasing the vessel. Press `A/V apply` or `R` to classify the whole vessel tree from those seeds. The candidate mask bridges close paired edges from hollow-looking vessels before skeletonization.
 
 ### Pre-seeding artery/vein
 

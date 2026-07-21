@@ -2,8 +2,8 @@
 IR vessel thresholding and artery/vein labeling GUI.
 
 This first-stage tool loads the E2E infrared localizer, creates an automatic
-dark-vessel mask, and lets the user classify vessel segments by clicking
-artery/vein/unknown points on the IR image.
+dark-vessel mask, and lets the user classify vessel segments by left-clicking
+artery/vein/unknown points on the IR image. Right-clicking a seed removes it.
 
 Saved labels:
   0 = background
@@ -1025,6 +1025,46 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
         # moves, because `_on_motion` only lays a segment every few pixels.
         _mark_seed_at(x1, y1, recover=recover)
 
+    def _remove_seed_at(col: int, row: int) -> bool:
+        """Remove the seed stroke under (or immediately beside) the pointer."""
+        target = _nearest_true(
+            rf_seed_mask > 0,
+            col,
+            row,
+            max_dist=max(2, int(state["brush_size"]) // 4),
+        )
+        if target is None:
+            state["message"] = "No seed under the pointer. Right-click directly on a seed to remove it."
+            return False
+
+        target_col, target_row = target
+        seed_label = int(rf_seed_mask[target_row, target_col])
+        components, _ = ndi_label(
+            rf_seed_mask == seed_label,
+            structure=np.ones((3, 3), dtype=np.uint8),
+        )
+        component_id = int(components[target_row, target_col])
+        if component_id == 0:
+            return False
+        remove = components == component_id
+
+        _push_undo()
+        removed_px = int(remove.sum())
+        rf_seed_mask[remove] = 0
+        label_manual[remove] = 0
+        _invalidate_graph()
+        state["rf_applied"] = False
+        remaining_px = int((rf_seed_mask > 0).sum())
+        if remaining_px:
+            state["message"] = (
+                f"Removed a {LABEL_NAMES[seed_label]} seed ({removed_px} px). "
+                "Press A/V apply to reclassify from the remaining seeds."
+            )
+        else:
+            state["message"] = f"Removed the last seed ({removed_px} px). Add a seed before A/V apply."
+        _clear_preview()
+        return True
+
     def _rf_candidate_mask() -> np.ndarray:
         """Vessel mask the A/V graph is built on.
 
@@ -1256,7 +1296,7 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
         spine.set_linewidth(0.8)
     _HELP_ROWS = [
         ("A / V / U", "artery / vein / unknown"),
-        ("click, drag", "mark seed"),
+        ("L-drag / R-click", "mark / remove seed"),
         ("R", "A/V apply"),
         ("D", "optic disc (freeform)"),
         ("shift+drag", "cut back the disc"),
@@ -1546,10 +1586,25 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             # mask as it was before the click and pay for the crop twice.
             if state["edit_mode"] in (None, "disc"):
                 _refresh_zoom_insets(event)
-        if event.inaxes not in axes or state["edit_mode"] is None or event.xdata is None or event.ydata is None:
+        if event.inaxes not in axes or event.xdata is None or event.ydata is None:
             return
         col = int(round(event.xdata))
         row = int(round(event.ydata))
+
+        # Seed removal is a direct gesture, independent of the selected editing
+        # mode. Consume it before the painting branches: previously every mouse
+        # button reached those branches, so a right-click could add a seed.
+        if event.button == 3:
+            state["mouse_pressed"] = False
+            state["last_seed_xy"] = None
+            state["force_crossing"] = False
+            _remove_seed_at(col, row)
+            _refresh_mask(reposition=True)
+            return
+
+        # Only the primary button paints, erases, or starts an optic-disc trace.
+        if event.button != 1 or state["edit_mode"] is None:
+            return
         state["force_crossing"] = bool("shift" in (getattr(event, "key", "") or ""))
         state["mouse_pressed"] = True
         if state["edit_mode"] == "disc":
