@@ -128,7 +128,14 @@ def segment_vessels_local_dark(
         mask = closing(mask, disk(CLOSING_RADIUS))
 
     if MIN_VESSEL_AREA > 0:
-        mask = remove_small_objects(mask.astype(bool), min_size=MIN_VESSEL_AREA)
+        # skimage renamed min_size -> max_size in 0.26; on that version the
+        # decorator rewrites the argument, so min_size=N and max_size=N select
+        # exactly the same blobs (size <= N).  The fallback keeps older skimage
+        # working, where only min_size exists.
+        try:
+            mask = remove_small_objects(mask.astype(bool), max_size=MIN_VESSEL_AREA)
+        except TypeError:
+            mask = remove_small_objects(mask.astype(bool), min_size=MIN_VESSEL_AREA)
 
     return mask.astype(bool)
 

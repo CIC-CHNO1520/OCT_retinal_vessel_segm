@@ -25,3 +25,6 @@ models/
 venv/
 env/
 .ipynb_checkpoints/
+
+# R console history, written wherever R is launched
+.Rhistory

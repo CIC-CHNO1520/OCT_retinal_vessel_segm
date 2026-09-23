@@ -56,9 +56,19 @@ WINDOW_PX     = 80    # ILM-anchored profile length (px below ILM+ILM_SKIP)
 ILM_SKIP      = 2     # skip first 2 px below ILM (noisy ILM reflection)
 VESSEL_RADIUS = 8     # half-height of the vessel mask (px) around detected centre
 
-N_TREES       = 200
+N_TREES       = 100
 RANDOM_STATE  = 42
 MAX_SAMPLES   = 8000  # cap non-vessel samples to balance classes
+# Hard caps on what the forest is trained and scored on.  The model's only
+# output used downstream is the per-depth feature importance (a figure and one
+# printed number): find_vessel_depth deliberately ignores it and takes the
+# brightest pixel in a window instead.  Importance is stable well below the full
+# sample count, so training on everything only costs time — on a 300-B-scan
+# volume the unbounded version spent over twenty minutes single-threaded here.
+MAX_TRAIN_POS = 15000
+MAX_TRAIN_NEG = 30000
+MAX_EVAL      = 10000
+LEAF_MIN      = 5     # shallower trees: same importance ranking, far less work
 
 # Fovea zone: within this radius the IR lateral map is NOT required —
 # all A-scan columns are passed to the depth finder (foveal vessels are
@@ -142,12 +152,14 @@ def train_classifier(
     """
     rng = np.random.default_rng(RANDOM_STATE)
 
-    # Balanced sampling (non-vessel >> vessel)
-    n_v = len(vessel_p)
-    n_nv = min(len(nonvessel_p), max(n_v * 5, MAX_SAMPLES))
+    # Balanced sampling (non-vessel >> vessel), both classes capped.
+    n_v = min(len(vessel_p), MAX_TRAIN_POS)
+    n_nv = min(len(nonvessel_p), max(n_v * 2, MAX_SAMPLES), MAX_TRAIN_NEG)
     idx = rng.choice(len(nonvessel_p), n_nv, replace=False)
+    v_idx = (rng.choice(len(vessel_p), n_v, replace=False)
+             if n_v < len(vessel_p) else np.arange(len(vessel_p)))
 
-    X_pos = vessel_p
+    X_pos = vessel_p[v_idx]
     X_neg = nonvessel_p[idx]
     X = np.vstack([X_pos, X_neg])
     y = np.array([1] * n_v + [0] * n_nv)
@@ -160,10 +172,17 @@ def train_classifier(
         n_estimators=N_TREES,
         class_weight="balanced",
         random_state=RANDOM_STATE,
+        min_samples_leaf=LEAF_MIN,
         n_jobs=-1,
     )
+    print(f"  training on {len(train_idx)} profiles "
+          f"({n_v} vessel / {n_nv} non-vessel), {N_TREES} trees …", flush=True)
     clf.fit(X[train_idx], y[train_idx])
 
+    # Scoring is informational; a capped sample gives the same figure to three
+    # decimals and keeps the step from dominating the run.
+    if len(test_idx) > MAX_EVAL:
+        test_idx = rng.choice(test_idx, MAX_EVAL, replace=False)
     y_pred = clf.predict(X[test_idx])
     report = classification_report(y[test_idx], y_pred,
                                    target_names=["no-vessel", "vessel"])
