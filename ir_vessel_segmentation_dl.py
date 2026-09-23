@@ -564,7 +564,7 @@ def _save_overlay(ir_norm: np.ndarray, mask: np.ndarray, out_path: Path) -> None
     Image.fromarray(rgb.astype(np.uint8)).save(str(out_path))
 
 
-def run(e2e_path: Path, out_dir: Path) -> None:
+def run(e2e_path: Path, out_dir: Path, model_path: Path | None = None) -> None:
     try:
         import sys as _sys
         _sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "MorphOCT3D"))
@@ -614,7 +614,11 @@ def run(e2e_path: Path, out_dir: Path) -> None:
     footprint = build_scan_footprint(vol, ir.shape)
 
     print("Loading U-Net …")
-    model, out_ch = load_model(MODEL_PATH)
+    # MorphOCT3D resolves the checkpoint itself (Weights/, an environment
+    # variable, or the legacy location) and passes it in, so the file it
+    # checked for is the file that actually gets loaded.  Called directly,
+    # this still falls back to the copy beside this module.
+    model, out_ch = load_model(model_path or MODEL_PATH)
     print(f"  Running on: {DEVICE}")
 
     print("Running inference …")
