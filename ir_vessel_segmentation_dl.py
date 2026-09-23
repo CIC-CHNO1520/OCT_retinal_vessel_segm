@@ -578,10 +578,37 @@ def run(e2e_path: Path, out_dir: Path) -> None:
     vol = ep.import_heyex_e2e(str(e2e_path))
     Z, Y, X = vol.data.shape
 
-    ir = np.asarray(vol.localizer.data).astype(np.float32)
+    # An image scan (PNG/JPEG/TIFF) has no localizer in the volume: MorphOCT3D
+    # reconstructs one by projecting the B-scans over an ILM-following slab and
+    # caches it as ir_image.npy.  Prefer that cache whenever it holds something,
+    # otherwise the segmentation would run on a blank placeholder.
+    ir = None
+    _ir_cache = Path(out_dir) / "Analysis" / "ir_image.npy"
+    if not _ir_cache.exists():
+        _ir_cache = Path(out_dir) / "ir_image.npy"
+    if _ir_cache.exists():
+        try:
+            _cached = np.asarray(np.load(str(_ir_cache))).astype(np.float32)
+            if _cached.size and float(_cached.max()) - float(_cached.min()) > 1e-6:
+                ir = _cached
+                print(f"  Using cached localizer: {_ir_cache.name}")
+        except Exception:
+            ir = None
+    _from_enface = False
+    if ir is None:
+        ir = np.asarray(vol.localizer.data).astype(np.float32)
+    else:
+        _from_enface = (Path(_ir_cache).parent / "enface.npy").exists()
     if ir.ndim == 3: ir = ir.mean(axis=-1)
     ir = (ir - ir.min()) / max(ir.max() - ir.min(), 1e-6)
-    print(f"  IR: {ir.shape}")
+    print(f"  {'OCT en face' if _from_enface else 'IR'}: {ir.shape}")
+
+    # The model was trained on IR, where vessels are DARK.  On an OCT en face
+    # over a superficial slab they are BRIGHT, so the image is inverted for
+    # inference only: fed as-is the network locks onto the gaps between vessels
+    # (mask covering 32% of the frame, sitting on the darker pixels), while
+    # inverted it returns the vessel network (20%, on the brighter pixels).
+    ir_for_model = (1.0 - ir) if _from_enface else ir
 
     print("Building scan footprint …")
     footprint = build_scan_footprint(vol, ir.shape)
@@ -591,7 +618,7 @@ def run(e2e_path: Path, out_dir: Path) -> None:
     print(f"  Running on: {DEVICE}")
 
     print("Running inference …")
-    prob = predict_fullimage(model, ir, out_ch=out_ch)
+    prob = predict_fullimage(model, ir_for_model, out_ch=out_ch)
 
     print("Thresholding …")
     # Full-image threshold — no footprint restriction so the mask is continuous.
@@ -600,7 +627,14 @@ def run(e2e_path: Path, out_dir: Path) -> None:
     if CLOSING_RADIUS > 0:
         mask = closing(mask, disk(CLOSING_RADIUS))
     if MIN_VESSEL_AREA > 0:
-        mask = remove_small_objects(mask.astype(bool), min_size=MIN_VESSEL_AREA)
+        # skimage renamed min_size -> max_size in 0.26; on that version the
+        # decorator rewrites the argument, so min_size=N and max_size=N select
+        # exactly the same blobs (size <= N).  The fallback keeps older skimage
+        # working, where only min_size exists.
+        try:
+            mask = remove_small_objects(mask.astype(bool), max_size=MIN_VESSEL_AREA)
+        except TypeError:
+            mask = remove_small_objects(mask.astype(bool), min_size=MIN_VESSEL_AREA)
     vessel_px = mask.sum()
     print(f"  Vessel pixels: {vessel_px} / {mask.size} ({100*vessel_px/mask.size:.1f}%)")
 
@@ -669,7 +703,10 @@ def reapply_ir_threshold(
     if CLOSING_RADIUS > 0:
         mask = closing(mask, disk(CLOSING_RADIUS))
     if min_size > 0:
-        mask = remove_small_objects(mask.astype(bool), min_size=int(min_size))
+        try:
+            mask = remove_small_objects(mask.astype(bool), max_size=int(min_size))
+        except TypeError:
+            mask = remove_small_objects(mask.astype(bool), min_size=int(min_size))
 
     # Apply manual pixel-level corrections on top of the automatic mask
     if manual_override is not None and manual_override.shape == mask.shape:
