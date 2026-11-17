@@ -29,10 +29,10 @@ from skimage.filters import apply_hysteresis_threshold, sato
 from skimage.morphology import closing, dilation, disk, remove_small_objects, skeletonize
 
 from vessel_graph_av import classify_av_graph
+from annotation_paths import ir_output_paths, prepare_volume_outputs
 
 
 BASE_DIR = Path(__file__).resolve().parent
-IR_ANNOTATIONS_DIR = BASE_DIR / "IR_Annotations"
 # Vessel half-widths to look for, in pixels. Covers the thinnest visible
 # capillaries up to the major arcades on a 768px localizer.
 VESSEL_SIGMAS = np.arange(1, 7)
@@ -72,22 +72,6 @@ LABEL_NAMES = {
 # anything it could not reach from a seed, and what an honest classifier returns
 # rather than guessing.
 UNKNOWN_LABEL = 3
-
-
-def _e2e_stem(e2e_path: str | os.PathLike[str]) -> str:
-    return Path(e2e_path).stem
-
-
-def ir_output_paths(e2e_path: str | os.PathLike[str]) -> dict[str, Path]:
-    stem = _e2e_stem(e2e_path)
-    return {
-        "label_mask": IR_ANNOTATIONS_DIR / f"{stem}_ir_label_mask.png",
-        "vessel_mask": IR_ANNOTATIONS_DIR / f"{stem}_ir_vessel_mask.png",
-        "seed_mask": IR_ANNOTATIONS_DIR / f"{stem}_ir_seed_mask.png",
-        "disc_mask": IR_ANNOTATIONS_DIR / f"{stem}_ir_disc_mask.png",
-        "overlay": IR_ANNOTATIONS_DIR / f"{stem}_ir_overlay.png",
-        "metadata": IR_ANNOTATIONS_DIR / f"{stem}_ir_labels.json",
-    }
 
 
 def load_ir_from_e2e(e2e_path: str | os.PathLike[str]) -> np.ndarray:
@@ -183,7 +167,7 @@ def save_ir_label_outputs(
     disc_mask: np.ndarray | None = None,
     seed_mask: np.ndarray | None = None,
 ) -> dict[str, Path]:
-    IR_ANNOTATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    prepare_volume_outputs(e2e_path, migrate_bscans=False)
     paths = ir_output_paths(e2e_path)
     label = np.clip(label_mask, 0, 3).astype(np.uint8)
     vessel = (label > 0).astype(np.uint8) * 255
@@ -240,6 +224,7 @@ class IRVesselLabelGUI:
     def __init__(self, root: tk.Tk, e2e_path: str):
         self.root = root
         self.e2e_path = e2e_path
+        prepare_volume_outputs(e2e_path, migrate_bscans=False)
         self.root.title("IR Vessel Threshold and Artery/Vein Labeling")
 
         self.ir = load_ir_from_e2e(e2e_path)
@@ -619,6 +604,7 @@ def _gui_keymap():
 
 
 def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
+    prepare_volume_outputs(e2e_path, migrate_bscans=False)
     import matplotlib
     # The macosx backend defers *every* canvas redraw until the current mouse
     # drag ends, so a stroke and the zoom insets only appear on release -- no

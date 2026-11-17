@@ -250,8 +250,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     paths = ir_output_paths(args.e2e)
-    if paths["label_mask"].exists() and not args.dry_run:
-        print(f"error: {paths['label_mask']} already exists -- it holds labels for this scan.\n"
+    legacy_mask = Path(__file__).resolve().parent / "IR_Annotations" / paths["label_mask"].name
+    existing_mask = paths["label_mask"] if paths["label_mask"].exists() else legacy_mask
+    if existing_mask.exists() and not args.dry_run:
+        print(f"error: {existing_mask} already exists -- it holds labels for this scan.\n"
               "       Refusing to overwrite. Move or delete it first if you want to re-seed.",
               file=sys.stderr)
         return 1

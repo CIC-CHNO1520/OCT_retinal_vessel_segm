@@ -99,6 +99,7 @@ First-stage IR labeling writes:
 The annotation window has four main areas:
 
 - Top toolbar: navigation, edit controls, save controls, label controls, brightness, and contrast.
+- `Previous: IR`: save current B-scan edits and return to IR segmentation/classification. Confirm the IR edits to save them, or use Skip/close to keep the previous saved IR labels. The B-scan window resumes at the same scan with its annotations preserved. The new IR labels affect future unannotated B-scans; completed B-scans keep their saved ovals.
 - Left panel: the IR localizer for E2E/IR-Bscan inputs. A yellow marker follows the current B-scan x-position.
 - Center panel: the B-scan annotation canvas.
 - Bottom panel: preview of the next B-scan.
@@ -109,6 +110,7 @@ The status bar shows the current scan index, mask state, unsaved state, selected
 
 1. Start the tool and choose the E2E scan.
 2. Move the pointer across the B-scan and verify the yellow marker tracks the correct IR location.
+   On a new scan, the app proposes vessel ovals from IR intersections and fits their independent width and height to the B-scan vessel model. The top touches your model's ILM. Unresolved crossings are left for manual annotation. Drag an oval or its handles to fit it freely. The model's ONL lower boundary (ELM), shown as an amber dashed line, is a hard depth limit. Saved annotations are kept on reopening. `Add IR proposals` adds missing fits while keeping current ovals.
 3. Choose a label: `A` for artery, `V` for vein, or `U` for unknown.
 4. Draw vessel regions by clicking and dragging on the B-scan.
 5. Toggle `P` if you need a magnified view of the IR panel.
@@ -117,7 +119,11 @@ The status bar shows the current scan index, mask state, unsaved state, selected
 8. Press `Ctrl+S` to save, or `→` (Right arrow) to save and advance to the next B-scan.
 9. Continue until every B-scan in the E2E has been saved.
 
-When all B-scans are complete, the tool exports the completed annotation package and moves the original E2E file to `Done/`.
+Outputs are grouped under `Annotations/<E2E name>/` from the first save: `IR_Annotations/` for IR labels, `masks/` for B-scan label masks and annotation JSON, and `Annotated_Bscan/` for B-scan images. Existing flat saves are copied into the matching volume folder when reopened; their originals are kept.
+
+Proposal scale uses the scan width in the filename divided by the stored image width (or the filename's legacy direct pixel pitch). Axial pitch is 3.87 µm/pixel, matching the existing Spectralis pipeline. The inter-B-scan distance field is not used as axial pitch. The retinal layer model's ILM is cached in this volume's `ILM/` folder. Its cache is refreshed if the source scan, model checkpoint, or scale changes. Where the model has no valid ILM, no oval is proposed.
+
+When all B-scans are complete, the tool adds overlays, mask JSON exports, and a manifest to that same volume folder and moves the original E2E file to `Done/`.
 
 ## 6. Drawing and Editing
 
@@ -129,6 +135,8 @@ Draw mode is the default mode.
 - Use `I` before drawing to mark the next ellipse as Only IR.
 
 Modify mode is enabled with `M`.
+
+Width and height can be changed independently to fit each vessel. The ONL lower boundary from the layer model caps all proposals and manual edits; saved masks are clipped pixel by pixel to the same boundary. `Fit current vessels` uses the B-scan vessel model to refit existing ovals on this scan, preserving their labels and Only IR flags. Earlier scans stay unchanged.
 
 - Click an ellipse to select it.
 - Drag inside the selected ellipse to move it.
@@ -153,7 +161,7 @@ Only IR annotations are stored separately in the Only IR label mask. They are us
 - Middle mouse drag: pan the B-scan canvas.
 - Brightness and contrast sliders: adjust B-scan display only.
 - IR brightness and contrast sliders: adjust the IR panel display only.
-- `T`: toggle annotation overlay fill and ellipse outlines.
+- `H` or `T`: hide/show annotation fill, ellipse outlines, and selection handles.
 - `P`: toggle a zoomed inset on the IR panel.
 - `Q`: toggle a zoomed inset on the annotation panel.
 
@@ -171,17 +179,13 @@ Navigation autosaves if the current B-scan has unsaved changes.
 
 ## 10. Saved Files
 
-For a source image stem `<stem>`, saving writes:
+For a source image stem `<stem>`, saving writes inside `Annotations/<E2E name>/`:
 
-- `OCT_Dataset_axial/Training/masks/<stem>_mask.png`
-  Binary vessel mask for non-Only IR annotations.
-- `OCT_Dataset_axial/Training/masks/<stem>_label_mask.png`
-  Multi-label mask for artery, vein, and unknown non-Only IR annotations.
-- `OCT_Dataset_axial/Training/masks/<stem>_only_ir_label_mask.png`
-  Multi-label mask for Only IR annotations.
-- `OCT_Dataset_axial/Training/masks/<stem>_annotations.json`
+- `masks/<stem>_label_mask.png`
+  Merged label mask: background `0`, artery/vein/unknown `1..3`, and their Only IR variants `4..6`.
+- `masks/<stem>_annotations.json`
   Editable ellipse metadata with labels and bounding boxes.
-- `OCT_Dataset_axial/Training/Annotated_Bscan/<stem>.png`
+- `Annotated_Bscan/<stem>.png`
   The B-scan image used for training.
 
 When a full E2E scan is complete, the export directory `Annotations/<E2E name>/` contains:
@@ -200,7 +204,7 @@ After you finish annotating the patients in `Dataset/`, train the axial segmenta
 python master_run.py train --epochs 150 --batch 4 --lr 1e-4 --size 512
 ```
 
-The training script reads B-scans from `OCT_Dataset_axial/Training/Annotated_Bscan/` and multiclass labels from `OCT_Dataset_axial/Training/masks/*_label_mask.png`.
+The training script reads B-scans and matching label masks from each `Annotations/<E2E name>/` folder. It also reads legacy flat training pairs, without counting migrated copies twice.
 
 Class values are:
 

@@ -23,11 +23,10 @@ For step-by-step annotation instructions, see [USER_GUIDE.md](USER_GUIDE.md).
 Local datasets, checkpoints, generated annotations, and trained weights are intentionally kept out of version control. Place or generate them under the project root as needed:
 
 - `Dataset/` - source Heidelberg `.E2E` scans for annotation.
-- `IR_Annotations/` - IR localizer artery/vein/unknown vessel labels from the first-stage GUI.
-- `OCT_Dataset_axial/Training/` - training B-scans, masks, and exported annotated B-scans.
+- `Annotations/<E2E name>/` - per-volume output folder, created when the scan is opened. Contains `IR_Annotations/`, `masks/`, and `Annotated_Bscan/`.
+- `IR_Annotations/` and `OCT_Dataset_axial/Training/` - legacy flat saves; automatically copied into the matching volume folder when reopened. The originals remain available.
 - `OCT_Dataset_axial/Test/` - test B-scans.
 - `OCT_Dataset_axial/Test/predictions/` - inference overlays and predictions.
-- `Annotations/` - completed per-E2E annotation exports.
 - `Done/` - completed `.E2E` scans moved after all B-scans are saved.
 - `checkpoints/` - existing MorphOCT3D-compatible checkpoints; left untouched by the artery/vein training workflow.
 - `checkpoints_artery_vein/` - new multiclass artery/vein/unknown checkpoints.
@@ -43,6 +42,8 @@ pip install -r requirements.txt
 ```
 
 Some workflows use optional packages such as `eyepy`, PyTorch, or scientific-image dependencies. Install any missing package reported by the command you are running.
+
+Vessel fitting and the ONL depth limit also use the existing MorphOCT3D code. Keep its folder alongside this repository, or set `MORPHOCT_ROOT` to its location. The retinal layer model uses `MorphOCT3D/Weights/weights_retinal_segm.pt`; B-scan vessel fitting uses this repository's `checkpoints/best_model.pth`. These model files remain local and are not included in Git.
 
 ## Quick Start
 
@@ -132,13 +133,14 @@ By default, this writes to `checkpoints_artery_vein/best_model_multiclass.pth`. 
 
 ## Annotation Shortcuts
 
+- `Previous: IR` toolbar button: save current B-scan edits, reopen the IR editor, then return to the same B-scan with refreshed IR labels. IR changes are used for future unannotated B-scans; completed B-scan annotations stay unchanged. Confirm saves IR changes; Skip or closing the editor keeps the previous saved labels.
 - `Left`: previous B-scan (auto-saves the current one if changed).
 - `Right`: save the current B-scan and go to the next.
 - `A`, `V`, `U`: set artery, vein, or unknown label for the new or selected ellipse.
 - `I`: toggle Only IR for the new or selected ellipse.
 - `M`: toggle Modify mode.
 - `Delete` / `Backspace`: delete the selected ellipse in Modify mode.
-- `T`: toggle annotation fill and ellipse visibility.
+- `H` or `T`: hide/show annotation fill, ellipse outlines, and selection handles.
 - `P`: toggle the zoomed IR inset.
 - `Q`: toggle the zoomed annotation inset.
 - `Ctrl+P`: copy annotations from the previous scan.
@@ -148,7 +150,7 @@ By default, this writes to `checkpoints_artery_vein/best_model_multiclass.pth`. 
 
 ## Generated Annotation Files
 
-First-stage IR labeling writes:
+Each volume saves under `Annotations/<E2E name>/` from the first save, even while annotation is incomplete. First-stage IR labeling writes inside that volume folder:
 
 - `IR_Annotations/<E2E name>_ir_label_mask.png`
 - `IR_Annotations/<E2E name>_ir_vessel_mask.png`
@@ -157,15 +159,19 @@ First-stage IR labeling writes:
 
 For each saved B-scan, the GUI writes:
 
-- `OCT_Dataset_axial/Training/masks/<stem>_mask.png`
-- `OCT_Dataset_axial/Training/masks/<stem>_label_mask.png`
-- `OCT_Dataset_axial/Training/masks/<stem>_only_ir_label_mask.png`
-- `OCT_Dataset_axial/Training/masks/<stem>_annotations.json`
-- `OCT_Dataset_axial/Training/Annotated_Bscan/<stem>.png`
+- `masks/<stem>_label_mask.png` (merged label mask, including Only IR classes)
+- `masks/<stem>_annotations.json`
+- `Annotated_Bscan/<stem>.png`
 
-When every B-scan from an E2E file has a saved mask, the tool exports a completed package to `Annotations/<E2E name>/` and moves the original E2E file to `Done/`.
+New B-scans open with editable vessel ovals located by the labelled IR crossings and fitted to the existing B-scan vessel U-Net. Each fit has independent horizontal and vertical dimensions. The top touches the ILM from your retinal layer model. The same model's ELM surface, the lower edge of the ONL, supplies the hard depth limit. Both surfaces are cached under the volume's `ILM/` folder. Crossings without a matching B-scan vessel detection are left for manual annotation rather than assigned an invented height.
 
-The model is trained from `OCT_Dataset_axial/Training/Annotated_Bscan/<stem>.png` and `OCT_Dataset_axial/Training/masks/<stem>_label_mask.png`.
+Saved B-scan edits take priority when reopening, including scans deliberately saved without vessels. Use `Add IR proposals` to add missing crossings to an existing scan while keeping its current ovals. Proposals retain artery/vein/unknown labels and open in Modify mode, ready to move, resize, relabel, delete, or mark Only IR. If vessel fitting is unavailable, existing ovals remain editable provided the retinal model can supply the ONL boundary. A missing filename scale or retinal model is reported and prevents edits or saves whose depth limit cannot be checked.
+
+Drawing and resizing are free: there is no locked aspect ratio. Proposals, drawing, moving, resizing, and saved mask pixels stay above the model's ONL lower boundary, including where it curves across the oval. A dashed amber trace shows this limit and is hidden with `H`. If a reliable boundary is unavailable, an invalid edit/save is refused. `Fit current vessels` refits the current scan while keeping its labels and Only IR flags. It does not edit earlier saved scans.
+
+When every B-scan from an E2E file has a saved mask, the tool adds `bscan_NNNN_overlay.jpg`, `bscan_NNNN_mask.json`, and `manifest.json` to the same volume folder and moves the original E2E file to `Done/`.
+
+The model reads `Annotations/*/Annotated_Bscan/<stem>.png` and matching `masks/<stem>_label_mask.png` files. Legacy flat training pairs are also supported; migrated copies are counted once.
 
 ## More Detail
 
