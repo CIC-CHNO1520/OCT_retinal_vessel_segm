@@ -133,6 +133,7 @@ Draw mode is the default mode.
 - Click inside an existing ellipse and drag to move it.
 - Use the label controls before drawing to set the label for new ellipses.
 - Use `I` before drawing to mark the next ellipse as Only IR.
+- Use `N` (or the `Not on IR` checkbox) to mark a vessel seen on the B-scan but not on the IR image. It is drawn with a dotted outline and a cross appears at its location on the IR view; crosses from the other B-scans of the volume are shown smaller. It is saved as an ordinary B-scan vessel (mask values 1..3) with `"not_on_ir": true` in the annotation JSON. Only IR and Not on IR are mutually exclusive.
 
 Modify mode is enabled with `M`.
 

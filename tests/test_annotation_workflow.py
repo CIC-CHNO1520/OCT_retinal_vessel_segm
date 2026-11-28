@@ -257,6 +257,25 @@ class AnnotationWorkflowTests(unittest.TestCase):
         self.assertEqual(json.dumps(annotator._ellipse_history), previous)
         self.assertTrue(annotator._unsaved)
 
+    def test_not_on_ir_flag_keeps_class_value_and_marks_ir(self):
+        annotator = app.VesselAnnotator.__new__(app.VesselAnnotator)
+        both = annotator._normalize_ellipse({'bbox': (0, 0, 4, 4), 'label': 'a',
+                                             'only_ir': True, 'not_on_ir': True})
+        self.assertTrue(both['only_ir'])
+        self.assertFalse(both['not_on_ir'])
+        self.assertFalse(annotator._normalize_ellipse({'bbox': (0, 0, 4, 4)})['not_on_ir'])
+        anns = [{'bbox': (2, 2, 8, 8), 'label': 'v', 'only_ir': False, 'not_on_ir': True}]
+        mask = np.array(annotator._build_label_mask_for_annotations((12, 12), anns))
+        self.assertEqual(set(np.unique(mask)), {0, 2})
+        annotator._ir_img = Image.new('L', (100, 100))
+        annotator.orig_img = Image.new('L', (20, 10))
+        annotator.images = ['one_bscan_0000.png']
+        annotator.idx = 0
+        annotator._e2e_geo = None
+        annotator.ellipses = anns + [{'bbox': (12, 2, 16, 8), 'label': 'a'}]
+        annotator._bscan_x_to_ir_xy = Mock(side_effect=lambda x: (x * 5.0, 50.0))
+        self.assertEqual(annotator._not_on_ir_ir_points(), [(25.0, 50.0, 'v', True)])
+
     def test_navigation_history_uses_saved_onl_constrained_coordinates(self):
         annotator=app.VesselAnnotator.__new__(app.VesselAnnotator)
         annotator.idx=0

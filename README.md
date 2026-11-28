@@ -138,6 +138,7 @@ By default, this writes to `checkpoints_artery_vein/best_model_multiclass.pth`. 
 - `Right`: save the current B-scan and go to the next.
 - `A`, `V`, `U`: set artery, vein, or unknown label for the new or selected ellipse.
 - `I`: toggle Only IR for the new or selected ellipse.
+- `N`: toggle Not on IR (vessel seen on the B-scan but not on IR) for the new or selected ellipse. Dotted outline; a cross marks its position on the IR panel (all scans of an E2E volume). Mask value stays 1..3; the flag is `not_on_ir` in the JSON.
 - `M`: toggle Modify mode.
 - `Delete` / `Backspace`: delete the selected ellipse in Modify mode.
 - `H` or `T`: hide/show annotation fill, ellipse outlines, and selection handles.

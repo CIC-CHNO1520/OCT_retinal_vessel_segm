@@ -13,6 +13,7 @@ Controls:
   →                   : Save current B-scan & go to next
   A / V / U           : Set label to artery / vein / unknown
   I                   : Toggle Only IR
+  N                   : Toggle Not on IR (seen on B-scan only; cross drawn on IR)
   M                   : Toggle modify mode
   Delete / Backspace  : Delete selected ellipse in modify mode
   H / T               : Toggle colored fills and ellipse outlines
@@ -174,9 +175,15 @@ class VesselAnnotator:
         self.ir_contrast = tk.DoubleVar(value=1.0)
         self.current_label = tk.StringVar(value=DEFAULT_LABEL)
         self.only_ir = tk.BooleanVar(value=False)
+        # Vessel resolvable on the B-scan but not visible on the IR/en-face view.
+        # Its mask value stays the normal class (1/2/3); the flag lives in the
+        # JSON and its location is marked with a cross on the IR panel.
+        self.not_on_ir = tk.BooleanVar(value=False)
+        self._not_on_ir_cache: dict[str, list[dict]] = {}
         self.modify_mode = tk.BooleanVar(value=False)
 
-        # Ellipses in image-space: {'bbox': (x1,y1,x2,y2), 'label': 'a|v|u', 'only_ir': bool}
+        # Ellipses in image-space:
+        # {'bbox': (x1,y1,x2,y2), 'label': 'a|v|u', 'only_ir': bool, 'not_on_ir': bool}
         self.ellipses: list[dict] = []
         self.canvas_ovals: list[int] = []
         self._selected_idx: int = -1
@@ -311,7 +318,10 @@ class VesselAnnotator:
                        selectcolor='#bdbdbd', command=self._update_label_status).pack(side=tk.LEFT, padx=2)
         tk.Checkbutton(adjustbar, text="Only IR (I)", variable=self.only_ir,
                        bg='#fff2bd', activebackground='#ffe58a', selectcolor='#ffe58a',
-                       command=self._update_label_status).pack(side=tk.LEFT, padx=6)
+                       command=lambda: self._on_flag_checkbox('only_ir')).pack(side=tk.LEFT, padx=6)
+        tk.Checkbutton(adjustbar, text="Not on IR (N)", variable=self.not_on_ir,
+                       bg='#d9f5e3', activebackground='#b6ebc9', selectcolor='#b6ebc9',
+                       command=lambda: self._on_flag_checkbox('not_on_ir')).pack(side=tk.LEFT, padx=2)
         ttk.Separator(adjustbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
         tk.Label(adjustbar, text="B Bright:").pack(side=tk.LEFT, padx=2)
         tk.Scale(adjustbar, variable=self.brightness, from_=0.3, to=3.0, resolution=0.1,
@@ -395,6 +405,8 @@ class VesselAnnotator:
         self.root.bind('<U>',       lambda _: self._set_current_label('u'))
         self.root.bind('<i>',       lambda _: self._toggle_only_ir())
         self.root.bind('<I>',       lambda _: self._toggle_only_ir())
+        self.root.bind('<n>',       lambda _: self._toggle_not_on_ir())
+        self.root.bind('<N>',       lambda _: self._toggle_not_on_ir())
         self.root.bind('<m>',       lambda _: self.toggle_modify_mode())
         self.root.bind('<M>',       lambda _: self.toggle_modify_mode())
         self.root.bind('<Delete>',  lambda _: self.delete_selected_ellipse())
@@ -908,6 +920,29 @@ class VesselAnnotator:
         for start in range(0, 360, 24):
             draw.arc([x1, y1, x2, y2], start=start, end=start + 12, fill=color, width=width)
 
+    def _draw_ellipse_outline(self, draw: ImageDraw.ImageDraw, ann, width: int = 3):
+        """PIL outline in the ellipse's style: dashed = only IR, dotted + centre
+        cross = not on IR, solid otherwise."""
+        normalized = self._normalize_ellipse(ann)
+        bbox = normalized['bbox']
+        color = LABELS[normalized['label']]['rgb']
+        if normalized['only_ir']:
+            self._draw_dashed_ellipse(draw, bbox, color, width=width)
+        elif normalized['not_on_ir']:
+            x1, y1, x2, y2 = bbox
+            for start in range(0, 360, 12):
+                draw.arc([x1, y1, x2, y2], start=start, end=start + 5, fill=color, width=width)
+            self._draw_cross(draw, ((x1 + x2) / 2.0, (y1 + y2) / 2.0), color,
+                             r=max(2.0, min(x2 - x1, y2 - y1) / 4.0), width=max(1, width - 1))
+        else:
+            draw.ellipse(bbox, outline=color, width=width)
+
+    @staticmethod
+    def _draw_cross(draw: ImageDraw.ImageDraw, center, color, r: float = 5.0, width: int = 2):
+        cx, cy = center
+        draw.line([(cx - r, cy - r), (cx + r, cy + r)], fill=color, width=width)
+        draw.line([(cx - r, cy + r), (cx + r, cy - r)], fill=color, width=width)
+
     def _make_annotation_overlay(
         self,
         bscan_img: Image.Image,
@@ -924,10 +959,7 @@ class VesselAnnotator:
             color_layer = Image.new('RGB', overlay_img.size, color)
             overlay_img = Image.composite(Image.blend(overlay_img, color_layer, 0.35), overlay_img, mask)
             outline = ImageDraw.Draw(overlay_img)
-            if normalized['only_ir']:
-                self._draw_dashed_ellipse(outline, normalized['bbox'], color, width=3)
-            else:
-                outline.ellipse(normalized['bbox'], outline=color, width=3)
+            self._draw_ellipse_outline(outline, normalized, width=3)
         return overlay_img
 
     @staticmethod
@@ -1051,7 +1083,7 @@ class VesselAnnotator:
         unsaved_tag = " ● UNSAVED" if self._unsaved else ""
         geo_tag = " | E2E geometry" if self._e2e_geo is not None else " | screenshot geometry"
         label = LABELS[self.current_label.get()]['name']
-        only_ir = " only IR" if self.only_ir.get() else ""
+        only_ir = " only IR" if self.only_ir.get() else (" not on IR" if self.not_on_ir.get() else "")
         mode_tag = " | MODIFY" if self.modify_mode.get() else ""
         selected_tag = f" | selected #{self._selected_idx + 1}" if self._selected_idx >= 0 else ""
         self.status_var.set(
@@ -1071,17 +1103,52 @@ class VesselAnnotator:
                 self._redraw()
             self._update_label_status()
 
-    def _toggle_only_ir(self):
+    def _flag_vars(self) -> dict[str, tk.BooleanVar]:
+        return {'only_ir': self.only_ir, 'not_on_ir': self.not_on_ir}
+
+    def _toggle_flag(self, name: str):
+        """Toggle 'only_ir' or 'not_on_ir'; the two are mutually exclusive."""
+        other = 'not_on_ir' if name == 'only_ir' else 'only_ir'
+        flags = self._flag_vars()
         if self.modify_mode.get() and self._valid_selected_idx():
             ann = self._normalize_ellipse(self.ellipses[self._selected_idx])
-            ann['only_ir'] = not ann['only_ir']
+            ann[name] = not ann[name]
+            if ann[name]:
+                ann[other] = False
             self.ellipses[self._selected_idx] = ann
-            self.only_ir.set(ann['only_ir'])
+            self._syncing_selection_controls = True
+            try:
+                flags[name].set(ann[name])
+                flags[other].set(ann[other])
+            finally:
+                self._syncing_selection_controls = False
             self._unsaved = True
             self._redraw()
         else:
-            self.only_ir.set(not self.only_ir.get())
+            flags[name].set(not flags[name].get())
+            if flags[name].get():
+                flags[other].set(False)
         self._update_label_status()
+
+    def _on_flag_checkbox(self, name: str):
+        other = 'not_on_ir' if name == 'only_ir' else 'only_ir'
+        flags = self._flag_vars()
+        if flags[name].get():
+            flags[other].set(False)
+        self._update_label_status()
+
+    def _toggle_only_ir(self):
+        self._toggle_flag('only_ir')
+
+    def _toggle_not_on_ir(self):
+        self._toggle_flag('not_on_ir')
+
+    def _flag_text(self, only_ir: bool, not_on_ir: bool) -> str:
+        if only_ir:
+            return " | only IR"
+        if not_on_ir:
+            return " | not on IR"
+        return ""
 
     def _update_label_status(self):
         if (
@@ -1092,11 +1159,12 @@ class VesselAnnotator:
             ann = self._normalize_ellipse(self.ellipses[self._selected_idx])
             ann['label'] = self.current_label.get()
             ann['only_ir'] = bool(self.only_ir.get())
+            ann['not_on_ir'] = bool(self.not_on_ir.get()) and not ann['only_ir']
             self.ellipses[self._selected_idx] = ann
             self._unsaved = True
             self._redraw()
         label = LABELS[self.current_label.get()]['name']
-        only_ir = " | only IR" if self.only_ir.get() else ""
+        only_ir = self._flag_text(self.only_ir.get(), self.not_on_ir.get())
         if self.modify_mode.get() and self._valid_selected_idx():
             self.info_var.set(f"Selected ellipse #{self._selected_idx + 1}: {label}{only_ir}")
         else:
@@ -1109,10 +1177,12 @@ class VesselAnnotator:
             bbox = ann.get('bbox', (0, 0, 0, 0))
             label = ann.get('label', DEFAULT_LABEL)
             only_ir = bool(ann.get('only_ir', False))
+            not_on_ir = bool(ann.get('not_on_ir', False)) and not only_ir
         else:
             bbox = ann
             label = DEFAULT_LABEL
             only_ir = False
+            not_on_ir = False
         if label not in LABELS:
             label = DEFAULT_LABEL
         x1, y1, x2, y2 = bbox
@@ -1120,6 +1190,7 @@ class VesselAnnotator:
             'bbox': (float(x1), float(y1), float(x2), float(y2)),
             'label': label,
             'only_ir': only_ir,
+            'not_on_ir': not_on_ir,
         }
 
     def _ellipse_bbox(self, ann) -> tuple[float, float, float, float]:
@@ -1131,6 +1202,9 @@ class VesselAnnotator:
     def _ellipse_only_ir(self, ann) -> bool:
         return self._normalize_ellipse(ann)['only_ir']
 
+    def _ellipse_not_on_ir(self, ann) -> bool:
+        return self._normalize_ellipse(ann)['not_on_ir']
+
     def _ellipse_color(self, ann) -> str:
         return LABELS[self._ellipse_label(ann)]['color']
 
@@ -1138,7 +1212,11 @@ class VesselAnnotator:
         return LABELS[self._ellipse_label(ann)]['rgb']
 
     def _ellipse_dash(self, ann):
-        return (5, 4) if self._ellipse_only_ir(ann) else None
+        if self._ellipse_only_ir(ann):
+            return (5, 4)
+        if self._ellipse_not_on_ir(ann):
+            return (2, 3)
+        return None
 
     # ======================================================== Thumbnails ===
 
@@ -1223,6 +1301,13 @@ class VesselAnnotator:
                 width=2,
             )
 
+        for ix, iy, label, is_current in self._not_on_ir_ir_points():
+            color = LABELS[label]['rgb']
+            r = 6 if is_current else 4
+            # dark halo so the cross reads on bright and dark IR alike
+            self._draw_cross(draw, (ix * scale, iy * scale), (0, 0, 0), r=r + 1, width=4 if is_current else 3)
+            self._draw_cross(draw, (ix * scale, iy * scale), color, r=r, width=2 if is_current else 1)
+
         if self._ir_cursor_xy is not None:
             ix, iy = self._ir_cursor_xy
             tx, ty = ix * scale, iy * scale
@@ -1250,6 +1335,48 @@ class VesselAnnotator:
                 width=1,
             )
         return ImageTk.PhotoImage(thumb)
+
+    def _not_on_ir_for_fname(self, fname: str) -> list[dict]:
+        """Saved 'not on IR' ellipses of another scan (cached; cleared on save)."""
+        if fname not in self._not_on_ir_cache:
+            self._not_on_ir_cache[fname] = [
+                ann for ann in self._load_annotation_json(fname) if ann['not_on_ir']
+            ]
+        return self._not_on_ir_cache[fname]
+
+    def _not_on_ir_ir_points(self) -> list[tuple[float, float, str, bool]]:
+        """IR positions (ix, iy, label, is_current_scan) of every 'not on IR' vessel.
+
+        The current scan uses the live ellipses; with E2E geometry the other
+        scans of the volume are shown too (in-session edits first, else saved).
+        """
+        points = []
+        if self._ir_img is None or self.orig_img is None or not self.images:
+            return points
+        for ann in self.ellipses:
+            ann = self._normalize_ellipse(ann)
+            if not ann['not_on_ir']:
+                continue
+            x1, _y1, x2, _y2 = ann['bbox']
+            xy = self._bscan_x_to_ir_xy((x1 + x2) / 2.0)
+            if xy is not None:
+                points.append((xy[0], xy[1], ann['label'], True))
+        if self._e2e_geo is None:
+            return points
+        for img_idx, fname in enumerate(self.images):
+            if img_idx == self.idx:
+                continue
+            if img_idx in self._ellipse_history:
+                anns = [self._normalize_ellipse(a) for a in self._ellipse_history[img_idx]]
+                anns = [a for a in anns if a['not_on_ir']]
+            else:
+                anns = self._not_on_ir_for_fname(fname)
+            for ann in anns:
+                x1, _y1, x2, _y2 = ann['bbox']
+                xy = self._e2e_ir_xy_for_fname(fname, (x1 + x2) / 2.0)
+                if xy is not None:
+                    points.append((xy[0], xy[1], ann['label'], False))
+        return points
 
     @staticmethod
     def _apply_ir_label_overlay(img: Image.Image, label_mask: Image.Image, alpha: float = 0.48) -> Image.Image:
@@ -1622,6 +1749,8 @@ class VesselAnnotator:
         self._draw_selection_handles()
         self._draw_onl_limit()
         self._draw_annotation_zoom_overlay()
+        # Keeps the IR 'not on IR' crosses in step with moves, deletes and undo.
+        self._refresh_ir_panel()
 
     def _draw_onl_limit(self):
         if self._onl_surface is None or not self.show_overlay:
@@ -1644,12 +1773,7 @@ class VesselAnnotator:
         draw = ImageDraw.Draw(img)
         if self.show_overlay and self.ellipses:
             for ann in self.ellipses:
-                bbox = self._ellipse_bbox(ann)
-                color = self._ellipse_rgb(ann)
-                if self._ellipse_only_ir(ann):
-                    self._draw_dashed_ellipse(draw, bbox, color, width=3)
-                else:
-                    draw.ellipse(bbox, outline=color, width=3)
+                self._draw_ellipse_outline(draw, ann, width=3)
         # The ellipse currently being dragged out lives only as a temporary
         # canvas item and has not entered `self.ellipses` yet, so without this
         # the zoom inset shows every committed vessel except the one you are
@@ -1661,11 +1785,12 @@ class VesselAnnotator:
             x1, y1 = self._canvas_to_img(*self._drag_current_canvas)
             bbox = (int(min(x0, x1)), int(min(y0, y1)), int(max(x0, x1)), int(max(y0, y1)))
             if bbox[2] - bbox[0] >= 1 and bbox[3] - bbox[1] >= 1:
-                color = LABELS[self.current_label.get()]['rgb']
-                if self.only_ir.get():
-                    self._draw_dashed_ellipse(draw, bbox, color, width=3)
-                else:
-                    draw.ellipse(bbox, outline=color, width=3)
+                self._draw_ellipse_outline(draw, {
+                    'bbox': bbox,
+                    'label': self.current_label.get(),
+                    'only_ir': bool(self.only_ir.get()),
+                    'not_on_ir': bool(self.not_on_ir.get()),
+                }, width=3)
         return img
 
     def _draw_annotation_zoom_overlay(self):
@@ -1758,10 +1883,11 @@ class VesselAnnotator:
             try:
                 self.current_label.set(ann['label'])
                 self.only_ir.set(ann['only_ir'])
+                self.not_on_ir.set(ann['not_on_ir'])
             finally:
                 self._syncing_selection_controls = False
             label = LABELS[ann['label']]['name']
-            only_ir = " | only IR" if ann['only_ir'] else ""
+            only_ir = self._flag_text(ann['only_ir'], ann['not_on_ir'])
             self.info_var.set(f"Selected ellipse #{self._selected_idx + 1}: {label}{only_ir}")
         else:
             self.info_var.set("Modify mode: no ellipse selected.")
@@ -1999,6 +2125,7 @@ class VesselAnnotator:
             'bbox': bbox,
             'label': self.current_label.get(),
             'only_ir': bool(self.only_ir.get()),
+            'not_on_ir': bool(self.not_on_ir.get()) and not bool(self.only_ir.get()),
         }
         self.ellipses.append(ann)
         self._unsaved = True
@@ -2013,6 +2140,8 @@ class VesselAnnotator:
                 dash=self._ellipse_dash(ann),
             )
             self.canvas_ovals.append(oid)
+        if ann['not_on_ir']:
+            self._refresh_ir_panel()
         self._update_status()
 
     def _new_oval_bbox(self, cx0, cy0, cx1, cy1):
@@ -2142,7 +2271,13 @@ class VesselAnnotator:
             "        cursor and magnifies the IR/en-face view.\n\n"
             "Q  —  Toggle the zoomed annotation inset. When on, it follows\n"
             "        the cursor and magnifies the B-scan with your\n"
-            "        annotations, including the ellipse you are drawing.",
+            "        annotations, including the ellipse you are drawing.\n\n"
+            "Vessel flags (apply to the next ellipse, or to the selected\n"
+            "one in modify mode):\n"
+            "I  —  Only IR: seen on IR, not resolvable on the B-scan\n"
+            "        (dashed outline).\n"
+            "N  —  Not on IR: seen on the B-scan but not on IR (dotted\n"
+            "        outline); a cross marks its position on the IR view.",
         )
 
     def toggle_overlay(self):
@@ -2246,6 +2381,7 @@ class VesselAnnotator:
         bscan_path = self._export_current_annotated_bscan()
         self.existing_mask = label_mask.point(lambda v: 255 if v else 0).convert('L')
         self.ellipses = normalized
+        self._not_on_ir_cache.pop(fname, None)
         self._replace_existing_mask = False
         self._unsaved = False
         self.info_var.set(f"Saved labels → {label_mask_path} | B-scan → {bscan_path}")
