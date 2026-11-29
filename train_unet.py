@@ -15,6 +15,7 @@ import time
 import random
 import argparse
 import json
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -24,6 +25,8 @@ from torch.utils.data import Dataset, DataLoader, random_split
 import torchvision.transforms.functional as TF
 from PIL import Image
 import matplotlib.pyplot as plt
+
+from annotation_paths import ANNOTATIONS_DIR
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TRAIN_RAW_DIR = os.path.join(BASE_DIR, 'OCT_Dataset_axial', 'Training')
@@ -249,31 +252,52 @@ def combined_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 # Dataset
 # =========================================================================
 
+def collect_training_pairs(
+    img_dir: str, mask_dir: str, volume_root: str | Path | None = None,
+) -> list[tuple[str, str]]:
+    """Read volume folders plus legacy flat saves, preferring volume copies."""
+    pairs: list[tuple[str, str]] = []
+    volume_image_names: set[str] = set()
+    if volume_root is not None and Path(volume_root).is_dir():
+        for volume in sorted(Path(volume_root).iterdir()):
+            images = volume / 'Annotated_Bscan'
+            if not images.is_dir():
+                continue
+            for image in sorted(images.iterdir()):
+                if not image.is_file() or image.suffix.lower() not in IMAGE_EXTS:
+                    continue
+                mask = volume / 'masks' / f'{image.stem}_label_mask.png'
+                if mask.is_file():
+                    pairs.append((str(image), str(mask)))
+                    volume_image_names.add(image.name)
+
+    if Path(img_dir).is_dir():
+        for image in sorted(Path(img_dir).iterdir()):
+            if (not image.is_file() or image.suffix.lower() not in IMAGE_EXTS
+                    or image.name in volume_image_names):
+                continue
+            mask = Path(mask_dir) / f'{image.stem}_label_mask.png'
+            if mask.is_file():
+                pairs.append((str(image), str(mask)))
+    return pairs
+
+
 class VesselDataset(Dataset):
-    def __init__(self, img_dir: str, mask_dir: str, size: int = 512, augment: bool = True):
+    def __init__(self, img_dir: str, mask_dir: str, size: int = 512, augment: bool = True,
+                 volume_root: str | Path | None = None):
         self.img_dir = img_dir
         self.mask_dir = mask_dir
         self.size = size
         self.augment = augment
 
-        mask_files = {os.path.splitext(f)[0] for f in os.listdir(mask_dir) if f.endswith('_label_mask.png')}
-        self.pairs: list[tuple[str, str]] = []
-        for f in sorted(os.listdir(img_dir)):
-            if os.path.splitext(f)[1].lower() not in IMAGE_EXTS:
-                continue
-            stem = os.path.splitext(f)[0]
-            mask_stem = f'{stem}_label_mask'
-            if mask_stem in mask_files:
-                self.pairs.append((
-                    os.path.join(img_dir, f),
-                    os.path.join(mask_dir, f'{mask_stem}.png')
-                ))
+        self.pairs = collect_training_pairs(img_dir, mask_dir, volume_root)
 
         if not self.pairs:
             raise RuntimeError(
                 f"No image-mask pairs found.\n"
                 f"  Images: {img_dir}\n"
                 f"  Masks:  {mask_dir}\n"
+                f"  Volumes: {volume_root}\n"
                 f"Run annotate_vessels.py first to create label masks."
             )
         print(f"Found {len(self.pairs)} annotated image(s).")
@@ -406,7 +430,8 @@ def train(args):
     n_exported = prepare_annotated_bscan_folder()
     print(f"Prepared {n_exported} annotated B-scan image(s): {TRAIN_IMG_DIR}")
 
-    dataset = VesselDataset(TRAIN_IMG_DIR, TRAIN_MASK_DIR, size=args.size, augment=True)
+    dataset = VesselDataset(TRAIN_IMG_DIR, TRAIN_MASK_DIR, size=args.size, augment=True,
+                            volume_root=ANNOTATIONS_DIR)
 
     n_total = len(dataset)
     n_val = max(1, int(n_total * 0.2))
@@ -419,7 +444,8 @@ def train(args):
     train_set, val_set = random_split(dataset, [n_train, n_val])
 
     # Disable augment for val — patch into dataset via a wrapper
-    val_set.dataset = VesselDataset(TRAIN_IMG_DIR, TRAIN_MASK_DIR, size=args.size, augment=False)
+    val_set.dataset = VesselDataset(TRAIN_IMG_DIR, TRAIN_MASK_DIR, size=args.size, augment=False,
+                                   volume_root=ANNOTATIONS_DIR)
 
     train_loader = DataLoader(train_set, batch_size=args.batch, shuffle=True,
                               num_workers=0, pin_memory=False)

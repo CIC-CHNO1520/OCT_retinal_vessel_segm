@@ -11,38 +11,43 @@ For step-by-step annotation instructions, see [USER_GUIDE.md](USER_GUIDE.md).
 - `train_unet.py` - Attention U-Net training script.
 - `test_unet.py` - model inference and overlay generation.
 - `vessel_graph_av.py` - vessel-graph artery/vein classification (segment features + topological seed propagation).
-- `ir_vessel_segmentation.py` - classical IR vessel segmentation workflow.
 - `ir_vessel_segmentation_dl.py` - deep-learning IR vessel segmentation workflow.
-- `ir_av_preseed.py` - pre-seed the IR labeling GUI with artery/vein predictions from the lateral model (see [Pre-seeding artery/vein](#pre-seeding-arteryvein)).
 - `axial_vessel_detection.py` - classical axial OCT vessel detection workflow.
-- `axial_vessel_detection_dl.py` - deep-learning axial OCT vessel detection workflow.
-- `registration_manual_check.py` - manual B-scan to IR correspondence checker.
 
 ## Expected Data Layout
 
-Local datasets, checkpoints, generated annotations, and trained weights are intentionally kept out of version control. Place or generate them under the project root as needed:
+Local datasets and generated annotations are kept out of version control. The three model weights the tools need are in Git LFS (see Setup); other checkpoints stay local. Place or generate the rest under the project root as needed:
 
 - `Dataset/` - source Heidelberg `.E2E` scans for annotation.
-- `IR_Annotations/` - IR localizer artery/vein/unknown vessel labels from the first-stage GUI.
-- `OCT_Dataset_axial/Training/` - training B-scans, masks, and exported annotated B-scans.
+- `Annotations/<E2E name>/` - per-volume output folder, created when the scan is opened. Contains `IR_Annotations/`, `masks/`, and `Annotated_Bscan/`.
+- `IR_Annotations/` and `OCT_Dataset_axial/Training/` - legacy flat saves; automatically copied into the matching volume folder when reopened. The originals remain available.
 - `OCT_Dataset_axial/Test/` - test B-scans.
 - `OCT_Dataset_axial/Test/predictions/` - inference overlays and predictions.
-- `Annotations/` - completed per-E2E annotation exports.
 - `Done/` - completed `.E2E` scans moved after all B-scans are saved.
-- `checkpoints/` - existing MorphOCT3D-compatible checkpoints; left untouched by the artery/vein training workflow.
+- `checkpoints/` - MorphOCT3D-compatible checkpoints; `best_model.pth` (B-scan vessel U-Net) is in Git LFS, the others stay local. Left untouched by the artery/vein training workflow.
 - `checkpoints_artery_vein/` - new multiclass artery/vein/unknown checkpoints.
-- `models/` - trained IR/lateral model weights.
+- `models/` - trained IR/lateral model weights; `unet_ir_selftrain.pth` (IR vessel U-Net) is in Git LFS.
+- `Weights/weights_retinal_segm.pt` - retinal layer model (ILM/ONL limits), in Git LFS.
+- `morphoct_vendor/` - copies of the MorphOCT3D modules this repository uses (see its README).
 - `Fundus_IR_dataset_lateral/` - optional fundus/IR data for lateral model training.
 
 ## Setup
 
 ```bash
+brew install git-lfs        # once per machine (or see git-lfs.com)
+git lfs install             # once per machine
+git clone git@github.com:CIC-CHNO1520/OCT_retinal_vessel_segm.git   # pulls the weights
+# in an existing clone: git lfs pull
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
 Some workflows use optional packages such as `eyepy`, PyTorch, or scientific-image dependencies. Install any missing package reported by the command you are running.
+
+Vessel fitting and the ONL depth limit use MorphOCT3D code, which is vendored in `morphoct_vendor/`, so the repository runs on its own. If `MORPHOCT_ROOT` is set, or a `MorphOCT3D` folder sits next to this repository, that live copy is used instead. The retinal layer model is `Weights/weights_retinal_segm.pt` and B-scan vessel fitting uses `checkpoints/best_model.pth`, both from Git LFS.
+
+The B-scan pixel size is read from the filename (e.g. `_6mm_`); when the name has none, it comes from the E2E scan length in degrees at 0.29 mm/deg (an assumed emmetropic eye).
 
 ## Quick Start
 
@@ -53,36 +58,6 @@ python annotate_vessels.py
 ```
 
 This opens a first-stage IR vessel labeling window before the B-scan annotation window. It shows synchronized IR image, vessel probability, and vessel mask panels with `IR contrast`, `Threshold`, `Min size`, `Mark seed`, `A/V apply`, `Erase all`, `Erase manual correction`, `Optic disc`, `Brush`, `Keep manual corrections`, and `Confirm` controls. A `Shortcuts` box in the lower right lists every key binding; `↑`/`↓` resize the brush and eraser without leaving the vessel you are working on. Select artery, vein, or unknown, then left-click or drag to mark vessel seeds on the IR image, probability panel, or vessel mask; right-click a seed to remove it without erasing the vessel. Press `A/V apply` or `R` to classify the whole vessel tree from those seeds. The candidate mask bridges close paired edges from hollow-looking vessels before skeletonization.
-
-### Pre-seeding artery/vein
-
-`models/unet_ir_selftrain.pth` is a 3-class model (background / artery / vein): it is
-pretrained on CHASE+DRIVE vessel masks, then fine-tuned on RAVIR. `ir_vessel_segmentation_dl`
-merges artery and vein into one mask because the OCT pipeline only wants geometry.
-`ir_av_preseed.py` keeps the classes apart and writes them to `IR_Annotations/` as
-*seeds*, so the GUI opens with the tree pre-classified and `A/V apply` grows it:
-
-```bash
-python ir_av_preseed.py Dataset/scan.E2E --dry-run --preview qc.png   # look first
-python ir_av_preseed.py Dataset/scan.E2E                              # then write
-```
-
-**This does not currently work on the 30° Heidelberg E2E localizers in `Dataset/`.**
-The model's vessel *geometry* transfers, but its artery/vein head collapses: on
-`BAXmar_OD_...horizontal_9.E2E` it labels ~84% of vessel pixels vein and yields 18
-confident artery pixels against 16412 vein, where on RAVIR it splits a healthy 40-56%
-artery. Known non-causes, each tested and ruled out: intensity/contrast (histogram
-matching and CLAHE do not recover arteries), optic-disc centring (disc-free crops of
-RAVIR still classify fine), and physical scale (RAVIR's burnt-in bar measures
-200 µm / 17 px = 11.8 µm/px against the localizer's 0.0390625°/px = 11.3 µm/px -- they
-already agree). Upsampling the localizer ~3x does rebalance the output, but there is no
-A/V ground truth for these scans, so a balanced split is not evidence of a correct one.
-
-`ir_av_preseed.py` therefore refuses to write when the artery/vein split is degenerate
-(see `MIN_CLASS_SHARE`) rather than seeding a whole tree with the wrong class -- a wrong
-seed propagates on `A/V apply` and has to be *noticed* before it can be undone, whereas
-an unlabelled vessel just costs a click. Label these scans by hand for now; the route to
-making this work is fine-tuning on your own labelled localizers, which the GUI produces.
 
 ### Vessel detection
 
@@ -132,13 +107,15 @@ By default, this writes to `checkpoints_artery_vein/best_model_multiclass.pth`. 
 
 ## Annotation Shortcuts
 
+- `Previous: IR` toolbar button: save current B-scan edits, reopen the IR editor, then return to the same B-scan with refreshed IR labels. IR changes are used for future unannotated B-scans; completed B-scan annotations stay unchanged. Confirm saves IR changes; Skip or closing the editor keeps the previous saved labels.
 - `Left`: previous B-scan (auto-saves the current one if changed).
 - `Right`: save the current B-scan and go to the next.
 - `A`, `V`, `U`: set artery, vein, or unknown label for the new or selected ellipse.
 - `I`: toggle Only IR for the new or selected ellipse.
+- `N`: toggle Not on IR (vessel seen on the B-scan but not on IR) for the new or selected ellipse. Dotted outline; a cross marks its position on the IR panel (all scans of an E2E volume). Mask value stays 1..3; the flag is `not_on_ir` in the JSON.
 - `M`: toggle Modify mode.
 - `Delete` / `Backspace`: delete the selected ellipse in Modify mode.
-- `T`: toggle annotation fill and ellipse visibility.
+- `H` or `T`: hide/show annotation fill, ellipse outlines, and selection handles.
 - `P`: toggle the zoomed IR inset.
 - `Q`: toggle the zoomed annotation inset.
 - `Ctrl+P`: copy annotations from the previous scan.
@@ -148,7 +125,7 @@ By default, this writes to `checkpoints_artery_vein/best_model_multiclass.pth`. 
 
 ## Generated Annotation Files
 
-First-stage IR labeling writes:
+Each volume saves under `Annotations/<E2E name>/` from the first save, even while annotation is incomplete. First-stage IR labeling writes inside that volume folder:
 
 - `IR_Annotations/<E2E name>_ir_label_mask.png`
 - `IR_Annotations/<E2E name>_ir_vessel_mask.png`
@@ -157,15 +134,19 @@ First-stage IR labeling writes:
 
 For each saved B-scan, the GUI writes:
 
-- `OCT_Dataset_axial/Training/masks/<stem>_mask.png`
-- `OCT_Dataset_axial/Training/masks/<stem>_label_mask.png`
-- `OCT_Dataset_axial/Training/masks/<stem>_only_ir_label_mask.png`
-- `OCT_Dataset_axial/Training/masks/<stem>_annotations.json`
-- `OCT_Dataset_axial/Training/Annotated_Bscan/<stem>.png`
+- `masks/<stem>_label_mask.png` (merged label mask, including Only IR classes)
+- `masks/<stem>_annotations.json`
+- `Annotated_Bscan/<stem>.png`
 
-When every B-scan from an E2E file has a saved mask, the tool exports a completed package to `Annotations/<E2E name>/` and moves the original E2E file to `Done/`.
+New B-scans open with editable vessel ovals located by the labelled IR crossings and fitted to the existing B-scan vessel U-Net. Each fit has independent horizontal and vertical dimensions. The top touches the ILM from your retinal layer model. The same model's ELM surface, the lower edge of the ONL, supplies the hard depth limit. Both surfaces are cached under the volume's `ILM/` folder. Crossings without a matching B-scan vessel detection are left for manual annotation rather than assigned an invented height.
 
-The model is trained from `OCT_Dataset_axial/Training/Annotated_Bscan/<stem>.png` and `OCT_Dataset_axial/Training/masks/<stem>_label_mask.png`.
+Saved B-scan edits take priority when reopening, including scans deliberately saved without vessels. Use `Add IR proposals` to add missing crossings to an existing scan while keeping its current ovals. Proposals retain artery/vein/unknown labels and open in Modify mode, ready to move, resize, relabel, delete, or mark Only IR. If vessel fitting is unavailable, existing ovals remain editable provided the retinal model can supply the ONL boundary. A missing filename scale or retinal model is reported and prevents edits or saves whose depth limit cannot be checked.
+
+Drawing and resizing are free: there is no locked aspect ratio. Proposals, drawing, moving, resizing, and saved mask pixels stay above the model's ONL lower boundary, including where it curves across the oval. A dashed amber trace shows this limit and is hidden with `H`. If a reliable boundary is unavailable, an invalid edit/save is refused. `Fit current vessels` refits the current scan while keeping its labels and Only IR flags. It does not edit earlier saved scans.
+
+When every B-scan from an E2E file has a saved mask, the tool adds `bscan_NNNN_overlay.jpg`, `bscan_NNNN_mask.json`, and `manifest.json` to the same volume folder and moves the original E2E file to `Done/`.
+
+The model reads `Annotations/*/Annotated_Bscan/<stem>.png` and matching `masks/<stem>_label_mask.png` files. Legacy flat training pairs are also supported; migrated copies are counted once.
 
 ## More Detail
 

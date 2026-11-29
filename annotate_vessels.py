@@ -13,9 +13,10 @@ Controls:
   →                   : Save current B-scan & go to next
   A / V / U           : Set label to artery / vein / unknown
   I                   : Toggle Only IR
+  N                   : Toggle Not on IR (seen on B-scan only; cross drawn on IR)
   M                   : Toggle modify mode
   Delete / Backspace  : Delete selected ellipse in modify mode
-  T                   : Toggle colored fills and ellipse outlines
+  H / T               : Toggle colored fills and ellipse outlines
   P                   : Toggle zoomed IR inset
   Q                   : Toggle zoomed annotation inset
   Ctrl+P              : Copy ellipses from previous scan
@@ -25,12 +26,13 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from PIL import Image, ImageDraw, ImageTk, ImageEnhance
 import argparse
-import glob
 import json
 import os
 import re
 import shutil
 import sys
+
+from annotation_paths import ir_output_paths, prepare_volume_outputs
 
 CANVAS_W = 1100
 CANVAS_H = 680
@@ -49,7 +51,6 @@ MASK_DIR = os.path.join(TRAINING_DIR, 'masks')
 ANNOTATED_BSCAN_DIR = os.path.join(TRAINING_DIR, 'Annotated_Bscan')
 DATASET_DIR = os.path.join(BASE_DIR, 'Dataset')
 DONE_DIR = os.path.join(BASE_DIR, 'Done')
-ANNOTATIONS_DIR = os.path.join(BASE_DIR, 'Annotations')
 LABELS = {
     'a': {'name': 'artery', 'color': 'red', 'rgb': (230, 40, 40), 'value': 1},
     'v': {'name': 'vein', 'color': 'blue', 'rgb': (40, 90, 240), 'value': 2},
@@ -114,16 +115,13 @@ def _e2e_prior_annotation_counts(e2e_path: str) -> tuple[bool, int]:
     its label mask exists; B-scan count is the saved label masks named for this
     E2E's stem (excluding the legacy only-IR files).
     """
-    ir_annotated = False
-    try:
-        from ir_vessel_label_gui import ir_output_paths
-        ir_annotated = ir_output_paths(e2e_path)['label_mask'].exists()
-    except Exception:
-        ir_annotated = False
+    volume_dir = prepare_volume_outputs(e2e_path)
+    ir_annotated = ir_output_paths(e2e_path)['label_mask'].exists()
     stem = os.path.splitext(os.path.basename(e2e_path))[0]
     n_bscans = sum(
-        1 for p in glob.glob(os.path.join(MASK_DIR, f'{stem}_bscan_*_label_mask.png'))
-        if not p.endswith('_only_ir_label_mask.png')
+        1 for p in (volume_dir / 'masks').iterdir()
+        if p.is_file() and p.name.startswith(f'{stem}_bscan_')
+        and p.name.endswith('_label_mask.png') and not p.name.endswith('_only_ir_label_mask.png')
     )
     return ir_annotated, n_bscans
 
@@ -137,9 +135,13 @@ class VesselAnnotator:
         # Reuse/restart is decided once up front in main() (right after the E2E
         # is chosen), so this GUI no longer prompts; it just honours the flag.
         self._restart_all = bool(restart_all)
-        self.mask_dir = MASK_DIR
+        self.volume_dir = str(prepare_volume_outputs(e2e_path)) if e2e_path else None
+        self.mask_dir = os.path.join(self.volume_dir, 'masks') if self.volume_dir else MASK_DIR
+        self.annotated_bscan_dir = (
+            os.path.join(self.volume_dir, 'Annotated_Bscan') if self.volume_dir else ANNOTATED_BSCAN_DIR
+        )
         os.makedirs(self.mask_dir, exist_ok=True)
-        os.makedirs(ANNOTATED_BSCAN_DIR, exist_ok=True)
+        os.makedirs(self.annotated_bscan_dir, exist_ok=True)
         self._e2e_geo = self._load_e2e_geometry(e2e_path)
 
         if self._e2e_geo is not None:
@@ -173,9 +175,15 @@ class VesselAnnotator:
         self.ir_contrast = tk.DoubleVar(value=1.0)
         self.current_label = tk.StringVar(value=DEFAULT_LABEL)
         self.only_ir = tk.BooleanVar(value=False)
+        # Vessel resolvable on the B-scan but not visible on the IR/en-face view.
+        # Its mask value stays the normal class (1/2/3); the flag lives in the
+        # JSON and its location is marked with a cross on the IR panel.
+        self.not_on_ir = tk.BooleanVar(value=False)
+        self._not_on_ir_cache: dict[str, list[dict]] = {}
         self.modify_mode = tk.BooleanVar(value=False)
 
-        # Ellipses in image-space: {'bbox': (x1,y1,x2,y2), 'label': 'a|v|u', 'only_ir': bool}
+        # Ellipses in image-space:
+        # {'bbox': (x1,y1,x2,y2), 'label': 'a|v|u', 'only_ir': bool, 'not_on_ir': bool}
         self.ellipses: list[dict] = []
         self.canvas_ovals: list[int] = []
         self._selected_idx: int = -1
@@ -224,6 +232,18 @@ class VesselAnnotator:
         self._bscan_content_bounds: tuple[float, float] | None = None
         self._last_cursor_img_x: float | None = None
 
+        self._ilm_surface = None
+        self._onl_surface = None
+        self._vessel_prob_cache = {}
+        self._proposal_pixel_um = None
+        self._pixel_scale_source = None
+        self._proposal_error = None
+        if self._e2e_geo is not None:
+            try:
+                from ir_bscan_proposals import pixel_scale
+                self._proposal_pixel_um, self._pixel_scale_source = pixel_scale(e2e_path, self._e2e_geo['x_count'])
+            except (ImportError, OSError, ValueError, RuntimeError):
+                pass
         self._build_ui()
         self._load_image()
 
@@ -238,6 +258,22 @@ class VesselAnnotator:
         # ---- Toolbar (spans both columns) ----
         toolbar = tk.Frame(self.root, bd=1, relief=tk.RAISED)
         toolbar.grid(row=0, column=0, columnspan=2, sticky='ew', padx=2, pady=2)
+        stagebar = tk.Frame(toolbar)
+        stagebar.pack(fill=tk.X)
+        ttk.Button(
+            stagebar, text="◀ Previous: IR", command=self.back_to_ir,
+            state=tk.NORMAL if self._e2e_geo is not None else tk.DISABLED,
+        ).pack(side=tk.LEFT, padx=2, pady=2)
+        ttk.Button(
+            stagebar, text="Add IR proposals", command=self.add_ir_proposals,
+            state=tk.NORMAL if self._e2e_geo is not None else tk.DISABLED,
+        ).pack(side=tk.LEFT, padx=2, pady=2)
+        ttk.Button(
+            stagebar, text="Fit current vessels", command=self.fit_current_vessels,
+            state=tk.NORMAL if self._e2e_geo is not None else tk.DISABLED,
+        ).pack(side=tk.LEFT, padx=2, pady=2)
+        self.proposal_scale_var = tk.StringVar(value="Free vessel fit | lower limit: ONL (ELM)")
+        tk.Label(stagebar, textvariable=self.proposal_scale_var).pack(side=tk.LEFT, padx=8)
         actionbar = tk.Frame(toolbar)
         actionbar.pack(fill=tk.X)
         adjustbar = tk.Frame(toolbar)
@@ -253,7 +289,7 @@ class VesselAnnotator:
                        selectcolor='#c3a7ff', command=self._on_modify_mode_changed).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Button(actionbar, text="Delete selected", command=self.delete_selected_ellipse).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
-        # Toggle Overlay (T), IR Zoom (P) and Ann Zoom (Q) are keyboard-only now
+        # Toggle Overlay (H/T), IR Zoom (P) and Ann Zoom (Q) are keyboard-only now
         # to free up toolbar room; the Help box by the sliders documents them.
         ttk.Button(actionbar, text="Copy Prev (Ctrl+P)", command=self.copy_prev_annotation).pack(side=tk.LEFT, padx=2, pady=1)
         ttk.Separator(actionbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
@@ -283,7 +319,10 @@ class VesselAnnotator:
                        selectcolor='#bdbdbd', command=self._update_label_status).pack(side=tk.LEFT, padx=2)
         tk.Checkbutton(adjustbar, text="Only IR (I)", variable=self.only_ir,
                        bg='#fff2bd', activebackground='#ffe58a', selectcolor='#ffe58a',
-                       command=self._update_label_status).pack(side=tk.LEFT, padx=6)
+                       command=lambda: self._on_flag_checkbox('only_ir')).pack(side=tk.LEFT, padx=6)
+        tk.Checkbutton(adjustbar, text="Not on IR (N)", variable=self.not_on_ir,
+                       bg='#d9f5e3', activebackground='#b6ebc9', selectcolor='#b6ebc9',
+                       command=lambda: self._on_flag_checkbox('not_on_ir')).pack(side=tk.LEFT, padx=2)
         ttk.Separator(adjustbar, orient='vertical').pack(side=tk.LEFT, fill='y', padx=4)
         tk.Label(adjustbar, text="B Bright:").pack(side=tk.LEFT, padx=2)
         tk.Scale(adjustbar, variable=self.brightness, from_=0.3, to=3.0, resolution=0.1,
@@ -348,6 +387,8 @@ class VesselAnnotator:
         self.root.bind('<Control-q>', lambda _: self.save_all_and_exit())
         self.root.bind('<t>',       lambda _: self.toggle_overlay())
         self.root.bind('<T>',       lambda _: self.toggle_overlay())
+        self.root.bind('<h>',       lambda _: self.toggle_overlay())
+        self.root.bind('<H>',       lambda _: self.toggle_overlay())
         self.root.bind('<p>',       lambda _: self.toggle_ir_zoom_overlay())
         self.root.bind('<P>',       lambda _: self.toggle_ir_zoom_overlay())
         self.root.bind('<q>',       lambda _: self.toggle_annotation_zoom_overlay())
@@ -365,6 +406,8 @@ class VesselAnnotator:
         self.root.bind('<U>',       lambda _: self._set_current_label('u'))
         self.root.bind('<i>',       lambda _: self._toggle_only_ir())
         self.root.bind('<I>',       lambda _: self._toggle_only_ir())
+        self.root.bind('<n>',       lambda _: self._toggle_not_on_ir())
+        self.root.bind('<N>',       lambda _: self._toggle_not_on_ir())
         self.root.bind('<m>',       lambda _: self.toggle_modify_mode())
         self.root.bind('<M>',       lambda _: self.toggle_modify_mode())
         self.root.bind('<Delete>',  lambda _: self.delete_selected_ellipse())
@@ -535,7 +578,7 @@ class VesselAnnotator:
 
     def _annotated_bscan_path_for_fname(self, fname: str) -> str:
         stem = os.path.splitext(os.path.basename(fname))[0]
-        return os.path.join(ANNOTATED_BSCAN_DIR, f'{stem}.png')
+        return os.path.join(self.annotated_bscan_dir, f'{stem}.png')
 
     def _has_saved_mask(self, img_idx: int) -> bool:
         return os.path.exists(self._label_mask_path_for_fname(self.images[img_idx]))
@@ -665,16 +708,85 @@ class VesselAnnotator:
     def _ellipses_for_first_load(self, fname: str) -> list[dict]:
         """Ellipses to show when a scan is opened for the first time this session.
 
-        Honours the E2E-level reuse/restart choice: on restart a scan with saved
-        annotations opens blank (its mask is replaced on next save), same state
-        as Clear All right after loading.
+        Saved edits take priority, including an intentionally empty annotation.
+        Fresh scans (or a restart) get editable IR vessel proposals.
         """
         saved = self._load_annotation_json(fname)
-        if self._restart_all and saved:
+        if not self._restart_all and os.path.exists(self._annotation_path_for_fname(fname)):
+            return saved
+        if self._restart_all:
             self._replace_existing_mask = True
             self._unsaved = True
+        proposed = self._ir_proposals_for_fname(fname)
+        if proposed:
+            self._unsaved = True
+            self.modify_mode.set(True)
+            self.info_var.set(f"Proposed {len(proposed)} vessels from IR. Drag ovals or handles to adjust them.")
+        return proposed
+
+    def _ir_proposals_for_fname(self, fname: str) -> list[dict]:
+        if self._e2e_geo is None or self._ir_label_mask is None or self._proposal_error:
             return []
-        return saved
+        import numpy as np
+        from ir_bscan_proposals import load_vessel_probability, vessel_ovals
+
+        z = self._scan_index_for_fname(fname)
+        if z is None:
+            return []
+        try:
+            if not self._ensure_retinal_boundaries():
+                return []
+            if z not in self._vessel_prob_cache:
+                bscan = self._e2e_bscan_image_for_fname(fname)
+                self._vessel_prob_cache[z] = load_vessel_probability(bscan, self.volume_dir, z)
+            lines = self._e2e_geo.get('scan_lines') or []
+            if z < len(lines):
+                x0, y0, x1, y1 = lines[z]
+            else:
+                transform = self._e2e_geo['transform']
+                p0 = transform @ np.array([0, self._e2e_geo['z_count'] - 1 - z, 1])
+                p1 = transform @ np.array([
+                    self._e2e_geo['x_count'] - 1, self._e2e_geo['z_count'] - 1 - z, 1,
+                ])
+                x0, y0, x1, y1 = float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])
+            mask_w, mask_h = self._ir_label_mask.size
+            sx = (mask_w - 1) / max(1, self._e2e_geo['ir_w'] - 1)
+            sy = (mask_h - 1) / max(1, self._e2e_geo['ir_h'] - 1)
+            line = (x0 * sx, y0 * sy, x1 * sx, y1 * sy)
+            return vessel_ovals(
+                np.asarray(self._ir_label_mask), line, self._ilm_surface[z],
+                self.orig_img.size, self._proposal_pixel_um,
+                onl_lower=self._onl_surface[z], vessel_probability=self._vessel_prob_cache[z],
+            )
+        except Exception as exc:
+            self._proposal_error = str(exc)
+            self.info_var.set(f"IR proposals unavailable: {exc}. You can still annotate manually.")
+            print(f"IR proposals unavailable: {exc}")
+            return []
+        finally:
+            self.root.config(cursor='')
+
+    def add_ir_proposals(self):
+        """Add missing IR crossings without replacing the user's existing ovals."""
+        self._proposal_error = None
+        proposed = self._ir_proposals_for_fname(self.images[self.idx])
+        added = 0
+        for ann in proposed:
+            left, _top, right, _bottom = ann['bbox']
+            if any(
+                max(left, self._ellipse_bbox(old)[0]) < min(right, self._ellipse_bbox(old)[2])
+                for old in self.ellipses
+            ):
+                continue
+            self.ellipses.append(ann)
+            added += 1
+        if added:
+            self._unsaved = True
+            self.modify_mode.set(True)
+            self._redraw()
+            self._update_status()
+        if not self._proposal_error:
+            self.info_var.set(f"Added {added} IR vessel proposals; existing annotations kept.")
 
     def _load_annotation_json(self, fname: str) -> list[dict]:
         path = self._annotation_path_for_fname(fname)
@@ -688,6 +800,72 @@ class VesselAnnotator:
             print(f"Could not load annotations from {path}: {exc}")
             return []
 
+    def _ensure_retinal_boundaries(self):
+        if self._onl_surface is not None:
+            return True
+        if self._e2e_geo is None:
+            self.info_var.set("An E2E volume is required to enforce the model's ONL limit.")
+            return False
+        try:
+            from ir_bscan_proposals import load_retinal_boundaries, pixel_scale
+            if self._proposal_pixel_um is None:
+                self._proposal_pixel_um, self._pixel_scale_source = pixel_scale(
+                    self._e2e_geo['path'], self._e2e_geo['x_count'])
+            self.info_var.set("Preparing ILM and ONL boundaries with your retinal layer model…")
+            self.root.config(cursor='watch')
+            self.root.update_idletasks()
+            bounds = load_retinal_boundaries(self._e2e_geo['path'], self._e2e_geo['bscan_data'],
+                                            self.volume_dir, self._proposal_pixel_um)
+            self._ilm_surface, self._onl_surface = bounds['ilm'], bounds['onl_lower']
+            return True
+        except Exception as exc:
+            self.info_var.set(f"ONL boundary unavailable: {exc}")
+            return False
+        finally:
+            self.root.config(cursor='')
+
+    def _current_onl_row(self):
+        if not self._ensure_retinal_boundaries():
+            return None
+        z = self._scan_index_for_fname(self.images[self.idx])
+        return None if z is None else self._onl_surface[z]
+
+    def _limit_edit_bbox(self, bbox, *, translate=False):
+        from ir_bscan_proposals import limit_oval_to_onl
+        lower = self._current_onl_row()
+        bounded = None if lower is None else limit_oval_to_onl(bbox, lower, self.orig_img.size, translate=translate)
+        if bounded is None:
+            self.info_var.set("No oval can be placed here within the model's ONL boundary.")
+        return bounded
+
+    def fit_current_vessels(self):
+        """Refit the current scan while retaining labels and earlier scans."""
+        self._proposal_error = None
+        candidates = self._ir_proposals_for_fname(self.images[self.idx])
+        adjusted, fitted = [], 0
+        used = set()
+        for original in self.ellipses:
+            ann = self._normalize_ellipse(original)
+            x1, _y1, x2, _y2 = ann['bbox']
+            eligible = [(i, p) for i, p in enumerate(candidates) if i not in used
+                        and max(x1, p['bbox'][0]) < min(x2, p['bbox'][2])]
+            if eligible:
+                i, proposal = min(eligible, key=lambda item: abs(sum(item[1]['bbox'][::2])/2-(x1+x2)/2))
+                ann['bbox'] = proposal['bbox']
+                used.add(i)
+                fitted += 1
+            bounded = self._limit_edit_bbox(ann['bbox'])
+            if bounded is None:
+                self.info_var.set("A current oval has no valid ONL boundary; saved annotations were kept.")
+                return
+            ann['bbox'] = bounded
+            adjusted.append(ann)
+        self.ellipses = adjusted
+        self._replace_existing_mask = True
+        self._unsaved = bool(adjusted) or self._unsaved
+        self._redraw()
+        self._update_status()
+        self.info_var.set(f"Fitted {fitted} current vessels. Resize freely; the ONL limit stays enforced.")
     def _build_label_mask_for_annotations(
         self,
         size: tuple[int, int],
@@ -744,6 +922,29 @@ class VesselAnnotator:
         for start in range(0, 360, 24):
             draw.arc([x1, y1, x2, y2], start=start, end=start + 12, fill=color, width=width)
 
+    def _draw_ellipse_outline(self, draw: ImageDraw.ImageDraw, ann, width: int = 3):
+        """PIL outline in the ellipse's style: dashed = only IR, dotted + centre
+        cross = not on IR, solid otherwise."""
+        normalized = self._normalize_ellipse(ann)
+        bbox = normalized['bbox']
+        color = LABELS[normalized['label']]['rgb']
+        if normalized['only_ir']:
+            self._draw_dashed_ellipse(draw, bbox, color, width=width)
+        elif normalized['not_on_ir']:
+            x1, y1, x2, y2 = bbox
+            for start in range(0, 360, 12):
+                draw.arc([x1, y1, x2, y2], start=start, end=start + 5, fill=color, width=width)
+            self._draw_cross(draw, ((x1 + x2) / 2.0, (y1 + y2) / 2.0), color,
+                             r=max(2.0, min(x2 - x1, y2 - y1) / 4.0), width=max(1, width - 1))
+        else:
+            draw.ellipse(bbox, outline=color, width=width)
+
+    @staticmethod
+    def _draw_cross(draw: ImageDraw.ImageDraw, center, color, r: float = 5.0, width: int = 2):
+        cx, cy = center
+        draw.line([(cx - r, cy - r), (cx + r, cy + r)], fill=color, width=width)
+        draw.line([(cx - r, cy + r), (cx + r, cy - r)], fill=color, width=width)
+
     def _make_annotation_overlay(
         self,
         bscan_img: Image.Image,
@@ -760,10 +961,7 @@ class VesselAnnotator:
             color_layer = Image.new('RGB', overlay_img.size, color)
             overlay_img = Image.composite(Image.blend(overlay_img, color_layer, 0.35), overlay_img, mask)
             outline = ImageDraw.Draw(overlay_img)
-            if normalized['only_ir']:
-                self._draw_dashed_ellipse(outline, normalized['bbox'], color, width=3)
-            else:
-                outline.ellipse(normalized['bbox'], outline=color, width=3)
+            self._draw_ellipse_outline(outline, normalized, width=3)
         return overlay_img
 
     @staticmethod
@@ -848,7 +1046,6 @@ class VesselAnnotator:
         if self._ir_img is None or self._e2e_geo is None:
             return None
         try:
-            from ir_vessel_label_gui import ir_output_paths
             path = ir_output_paths(self._e2e_geo['path'])['label_mask']
         except Exception:
             return None
@@ -888,7 +1085,7 @@ class VesselAnnotator:
         unsaved_tag = " ● UNSAVED" if self._unsaved else ""
         geo_tag = " | E2E geometry" if self._e2e_geo is not None else " | screenshot geometry"
         label = LABELS[self.current_label.get()]['name']
-        only_ir = " only IR" if self.only_ir.get() else ""
+        only_ir = " only IR" if self.only_ir.get() else (" not on IR" if self.not_on_ir.get() else "")
         mode_tag = " | MODIFY" if self.modify_mode.get() else ""
         selected_tag = f" | selected #{self._selected_idx + 1}" if self._selected_idx >= 0 else ""
         self.status_var.set(
@@ -908,17 +1105,52 @@ class VesselAnnotator:
                 self._redraw()
             self._update_label_status()
 
-    def _toggle_only_ir(self):
+    def _flag_vars(self) -> dict[str, tk.BooleanVar]:
+        return {'only_ir': self.only_ir, 'not_on_ir': self.not_on_ir}
+
+    def _toggle_flag(self, name: str):
+        """Toggle 'only_ir' or 'not_on_ir'; the two are mutually exclusive."""
+        other = 'not_on_ir' if name == 'only_ir' else 'only_ir'
+        flags = self._flag_vars()
         if self.modify_mode.get() and self._valid_selected_idx():
             ann = self._normalize_ellipse(self.ellipses[self._selected_idx])
-            ann['only_ir'] = not ann['only_ir']
+            ann[name] = not ann[name]
+            if ann[name]:
+                ann[other] = False
             self.ellipses[self._selected_idx] = ann
-            self.only_ir.set(ann['only_ir'])
+            self._syncing_selection_controls = True
+            try:
+                flags[name].set(ann[name])
+                flags[other].set(ann[other])
+            finally:
+                self._syncing_selection_controls = False
             self._unsaved = True
             self._redraw()
         else:
-            self.only_ir.set(not self.only_ir.get())
+            flags[name].set(not flags[name].get())
+            if flags[name].get():
+                flags[other].set(False)
         self._update_label_status()
+
+    def _on_flag_checkbox(self, name: str):
+        other = 'not_on_ir' if name == 'only_ir' else 'only_ir'
+        flags = self._flag_vars()
+        if flags[name].get():
+            flags[other].set(False)
+        self._update_label_status()
+
+    def _toggle_only_ir(self):
+        self._toggle_flag('only_ir')
+
+    def _toggle_not_on_ir(self):
+        self._toggle_flag('not_on_ir')
+
+    def _flag_text(self, only_ir: bool, not_on_ir: bool) -> str:
+        if only_ir:
+            return " | only IR"
+        if not_on_ir:
+            return " | not on IR"
+        return ""
 
     def _update_label_status(self):
         if (
@@ -929,11 +1161,12 @@ class VesselAnnotator:
             ann = self._normalize_ellipse(self.ellipses[self._selected_idx])
             ann['label'] = self.current_label.get()
             ann['only_ir'] = bool(self.only_ir.get())
+            ann['not_on_ir'] = bool(self.not_on_ir.get()) and not ann['only_ir']
             self.ellipses[self._selected_idx] = ann
             self._unsaved = True
             self._redraw()
         label = LABELS[self.current_label.get()]['name']
-        only_ir = " | only IR" if self.only_ir.get() else ""
+        only_ir = self._flag_text(self.only_ir.get(), self.not_on_ir.get())
         if self.modify_mode.get() and self._valid_selected_idx():
             self.info_var.set(f"Selected ellipse #{self._selected_idx + 1}: {label}{only_ir}")
         else:
@@ -946,20 +1179,23 @@ class VesselAnnotator:
             bbox = ann.get('bbox', (0, 0, 0, 0))
             label = ann.get('label', DEFAULT_LABEL)
             only_ir = bool(ann.get('only_ir', False))
+            not_on_ir = bool(ann.get('not_on_ir', False)) and not only_ir
         else:
             bbox = ann
             label = DEFAULT_LABEL
             only_ir = False
+            not_on_ir = False
         if label not in LABELS:
             label = DEFAULT_LABEL
         x1, y1, x2, y2 = bbox
         return {
-            'bbox': (int(x1), int(y1), int(x2), int(y2)),
+            'bbox': (float(x1), float(y1), float(x2), float(y2)),
             'label': label,
             'only_ir': only_ir,
+            'not_on_ir': not_on_ir,
         }
 
-    def _ellipse_bbox(self, ann) -> tuple[int, int, int, int]:
+    def _ellipse_bbox(self, ann) -> tuple[float, float, float, float]:
         return self._normalize_ellipse(ann)['bbox']
 
     def _ellipse_label(self, ann) -> str:
@@ -968,6 +1204,9 @@ class VesselAnnotator:
     def _ellipse_only_ir(self, ann) -> bool:
         return self._normalize_ellipse(ann)['only_ir']
 
+    def _ellipse_not_on_ir(self, ann) -> bool:
+        return self._normalize_ellipse(ann)['not_on_ir']
+
     def _ellipse_color(self, ann) -> str:
         return LABELS[self._ellipse_label(ann)]['color']
 
@@ -975,7 +1214,11 @@ class VesselAnnotator:
         return LABELS[self._ellipse_label(ann)]['rgb']
 
     def _ellipse_dash(self, ann):
-        return (5, 4) if self._ellipse_only_ir(ann) else None
+        if self._ellipse_only_ir(ann):
+            return (5, 4)
+        if self._ellipse_not_on_ir(ann):
+            return (2, 3)
+        return None
 
     # ======================================================== Thumbnails ===
 
@@ -1060,6 +1303,13 @@ class VesselAnnotator:
                 width=2,
             )
 
+        for ix, iy, label, is_current in self._not_on_ir_ir_points():
+            color = LABELS[label]['rgb']
+            r = 6 if is_current else 4
+            # dark halo so the cross reads on bright and dark IR alike
+            self._draw_cross(draw, (ix * scale, iy * scale), (0, 0, 0), r=r + 1, width=4 if is_current else 3)
+            self._draw_cross(draw, (ix * scale, iy * scale), color, r=r, width=2 if is_current else 1)
+
         if self._ir_cursor_xy is not None:
             ix, iy = self._ir_cursor_xy
             tx, ty = ix * scale, iy * scale
@@ -1087,6 +1337,48 @@ class VesselAnnotator:
                 width=1,
             )
         return ImageTk.PhotoImage(thumb)
+
+    def _not_on_ir_for_fname(self, fname: str) -> list[dict]:
+        """Saved 'not on IR' ellipses of another scan (cached; cleared on save)."""
+        if fname not in self._not_on_ir_cache:
+            self._not_on_ir_cache[fname] = [
+                ann for ann in self._load_annotation_json(fname) if ann['not_on_ir']
+            ]
+        return self._not_on_ir_cache[fname]
+
+    def _not_on_ir_ir_points(self) -> list[tuple[float, float, str, bool]]:
+        """IR positions (ix, iy, label, is_current_scan) of every 'not on IR' vessel.
+
+        The current scan uses the live ellipses; with E2E geometry the other
+        scans of the volume are shown too (in-session edits first, else saved).
+        """
+        points = []
+        if self._ir_img is None or self.orig_img is None or not self.images:
+            return points
+        for ann in self.ellipses:
+            ann = self._normalize_ellipse(ann)
+            if not ann['not_on_ir']:
+                continue
+            x1, _y1, x2, _y2 = ann['bbox']
+            xy = self._bscan_x_to_ir_xy((x1 + x2) / 2.0)
+            if xy is not None:
+                points.append((xy[0], xy[1], ann['label'], True))
+        if self._e2e_geo is None:
+            return points
+        for img_idx, fname in enumerate(self.images):
+            if img_idx == self.idx:
+                continue
+            if img_idx in self._ellipse_history:
+                anns = [self._normalize_ellipse(a) for a in self._ellipse_history[img_idx]]
+                anns = [a for a in anns if a['not_on_ir']]
+            else:
+                anns = self._not_on_ir_for_fname(fname)
+            for ann in anns:
+                x1, _y1, x2, _y2 = ann['bbox']
+                xy = self._e2e_ir_xy_for_fname(fname, (x1 + x2) / 2.0)
+                if xy is not None:
+                    points.append((xy[0], xy[1], ann['label'], False))
+        return points
 
     @staticmethod
     def _apply_ir_label_overlay(img: Image.Image, label_mask: Image.Image, alpha: float = 0.48) -> Image.Image:
@@ -1442,7 +1734,6 @@ class VesselAnnotator:
         self.canvas.create_image(self.offset_x, self.offset_y, anchor=tk.NW, image=self.photo)
 
         if not self.show_overlay:
-            self._draw_selection_handles()
             self._draw_annotation_zoom_overlay()
             return
 
@@ -1458,19 +1749,33 @@ class VesselAnnotator:
             )
             self.canvas_ovals.append(oid)
         self._draw_selection_handles()
+        self._draw_onl_limit()
         self._draw_annotation_zoom_overlay()
+        # Keeps the IR 'not on IR' crosses in step with moves, deletes and undo.
+        self._refresh_ir_panel()
+
+    def _draw_onl_limit(self):
+        if self._onl_surface is None or not self.show_overlay:
+            return
+        import numpy as np
+        z = self._scan_index_for_fname(self.images[self.idx])
+        if z is None:
+            return
+        row = self._onl_surface[z]
+        valid = np.isfinite(row)
+        changes = np.diff(np.r_[False, valid, False].astype(int))
+        for start, stop in zip(np.flatnonzero(changes==1), np.flatnonzero(changes==-1)):
+            if stop-start < 2:
+                continue
+            coords = [coord for x in range(start,stop) for coord in self._img_to_canvas(x,float(row[x]))]
+            self.canvas.create_line(*coords,fill='#e8ad42',width=1,dash=(4,3),tags='onl_limit')
 
     def _annotation_zoom_source_image(self) -> Image.Image:
         img = self._get_display_image()
         draw = ImageDraw.Draw(img)
         if self.show_overlay and self.ellipses:
             for ann in self.ellipses:
-                bbox = self._ellipse_bbox(ann)
-                color = self._ellipse_rgb(ann)
-                if self._ellipse_only_ir(ann):
-                    self._draw_dashed_ellipse(draw, bbox, color, width=3)
-                else:
-                    draw.ellipse(bbox, outline=color, width=3)
+                self._draw_ellipse_outline(draw, ann, width=3)
         # The ellipse currently being dragged out lives only as a temporary
         # canvas item and has not entered `self.ellipses` yet, so without this
         # the zoom inset shows every committed vessel except the one you are
@@ -1482,11 +1787,12 @@ class VesselAnnotator:
             x1, y1 = self._canvas_to_img(*self._drag_current_canvas)
             bbox = (int(min(x0, x1)), int(min(y0, y1)), int(max(x0, x1)), int(max(y0, y1)))
             if bbox[2] - bbox[0] >= 1 and bbox[3] - bbox[1] >= 1:
-                color = LABELS[self.current_label.get()]['rgb']
-                if self.only_ir.get():
-                    self._draw_dashed_ellipse(draw, bbox, color, width=3)
-                else:
-                    draw.ellipse(bbox, outline=color, width=3)
+                self._draw_ellipse_outline(draw, {
+                    'bbox': bbox,
+                    'label': self.current_label.get(),
+                    'only_ir': bool(self.only_ir.get()),
+                    'not_on_ir': bool(self.not_on_ir.get()),
+                }, width=3)
         return img
 
     def _draw_annotation_zoom_overlay(self):
@@ -1579,10 +1885,11 @@ class VesselAnnotator:
             try:
                 self.current_label.set(ann['label'])
                 self.only_ir.set(ann['only_ir'])
+                self.not_on_ir.set(ann['not_on_ir'])
             finally:
                 self._syncing_selection_controls = False
             label = LABELS[ann['label']]['name']
-            only_ir = " | only IR" if ann['only_ir'] else ""
+            only_ir = self._flag_text(ann['only_ir'], ann['not_on_ir'])
             self.info_var.set(f"Selected ellipse #{self._selected_idx + 1}: {label}{only_ir}")
         else:
             self.info_var.set("Modify mode: no ellipse selected.")
@@ -1604,7 +1911,7 @@ class VesselAnnotator:
 
     def _draw_selection_handles(self):
         self._selection_handles = []
-        if not (self.modify_mode.get() and self._valid_selected_idx()):
+        if not (self.show_overlay and self.modify_mode.get() and self._valid_selected_idx()):
             return
         ann = self.ellipses[self._selected_idx]
         x1, y1, x2, y2 = self._ellipse_bbox(ann)
@@ -1625,7 +1932,7 @@ class VesselAnnotator:
             self._selection_handles.append(hid)
 
     def _hit_resize_handle(self, cx: float, cy: float) -> str | None:
-        if not (self.modify_mode.get() and self._valid_selected_idx()):
+        if not (self.show_overlay and self.modify_mode.get() and self._valid_selected_idx()):
             return None
         half = 8
         for handle, (hx, hy) in self._selection_handle_points(self.ellipses[self._selected_idx]).items():
@@ -1679,7 +1986,7 @@ class VesselAnnotator:
         elif handle == 'e':
             nx2 = int(ix)
 
-        min_size = 4
+        min_size = 1
         if nx2 < nx1:
             nx1, nx2 = nx2, nx1
         if ny2 < ny1:
@@ -1688,8 +1995,12 @@ class VesselAnnotator:
             return
 
         ann = self._normalize_ellipse(self.ellipses[self._selected_idx])
-        ann['bbox'] = (nx1, ny1, nx2, ny2)
+        bbox = self._limit_edit_bbox((nx1, ny1, nx2, ny2))
+        if bbox is None:
+            return
+        ann['bbox'] = bbox
         self.ellipses[self._selected_idx] = ann
+        self._replace_existing_mask = True
         self._redraw()
 
     def _on_press(self, event):
@@ -1709,9 +2020,19 @@ class VesselAnnotator:
                 x1, y1, x2, y2 = self._ellipse_bbox(self.ellipses[hit])
                 click_ix, click_iy = self._canvas_to_img(event.x, event.y)
                 self._move_offset = (click_ix - (x1 + x2) / 2, click_iy - (y1 + y2) / 2)
-            else:
-                self._edit_action = None
-                self._move_idx = -1
+                return
+            # Empty space: deselect and draw a new ellipse. Scans with IR
+            # proposals open in modify mode, and without this there was no way
+            # to add a vessel the proposals missed short of leaving the mode.
+            self._edit_action = None
+            self._move_idx = -1
+            self._drag_start_canvas = (event.x, event.y)
+            self._drag_item = self.canvas.create_oval(
+                event.x, event.y, event.x, event.y,
+                outline=LABELS[self.current_label.get()]['color'],
+                width=2,
+                dash=self._ellipse_dash({'only_ir': self.only_ir.get(), 'not_on_ir': self.not_on_ir.get()}) or (6, 3),
+            )
             return
 
         hit = self._hit_ellipse(event.x, event.y)
@@ -1744,17 +2065,26 @@ class VesselAnnotator:
             iw, ih = self.orig_img.size
             ncx = max(hw, min(iw - hw, ix - ox))
             ncy = max(hh, min(ih - hh, iy - oy))
-            ann['bbox'] = (int(ncx - hw), int(ncy - hh), int(ncx + hw), int(ncy + hh))
+            bbox = self._limit_edit_bbox((ncx-hw, ncy-hh, ncx+hw, ncy+hh), translate=True)
+            if bbox is None:
+                return
+            ann['bbox'] = bbox
             self.ellipses[self._move_idx] = ann
-            cx1, cy1 = self._img_to_canvas(ncx - hw, ncy - hh)
-            cx2, cy2 = self._img_to_canvas(ncx + hw, ncy + hh)
+            self._replace_existing_mask = True
+            cx1, cy1 = self._img_to_canvas(bbox[0], bbox[1])
+            cx2, cy2 = self._img_to_canvas(bbox[2], bbox[3])
             if self._move_idx < len(self.canvas_ovals):
                 self.canvas.coords(self.canvas_ovals[self._move_idx], cx1, cy1, cx2, cy2)
             if self.modify_mode.get():
                 self._redraw()
         elif self._drag_item and self._drag_start_canvas:
             x0, y0 = self._drag_start_canvas
-            self.canvas.coords(self._drag_item, x0, y0, event.x, event.y)
+            bbox = self._new_oval_bbox(x0, y0, event.x, event.y)
+            if bbox is None:
+                return
+            cx1, cy1 = self._img_to_canvas(bbox[0], bbox[1])
+            cx2, cy2 = self._img_to_canvas(bbox[2], bbox[3])
+            self.canvas.coords(self._drag_item, cx1, cy1, cx2, cy2)
             self._drag_current_canvas = (event.x, event.y)
         self._update_annotation_zoom_from_canvas(event.x, event.y)
         self._update_ir_cursor_from_canvas(event.x, event.y)
@@ -1800,24 +2130,20 @@ class VesselAnnotator:
         if abs(x1 - x0) < 4 and abs(y1 - y0) < 4:
             return
 
-        ix0, iy0 = self._canvas_to_img(min(x0, x1), min(y0, y1))
-        ix1, iy1 = self._canvas_to_img(max(x0, x1), max(y0, y1))
-        iw, ih = self.orig_img.size
-        ix0 = max(0, min(iw - 1, ix0))
-        iy0 = max(0, min(ih - 1, iy0))
-        ix1 = max(0, min(iw, ix1))
-        iy1 = max(0, min(ih, iy1))
-
+        bbox = self._new_oval_bbox(x0, y0, x1, y1)
+        if bbox is None or bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+            return
         ann = {
-            'bbox': (int(ix0), int(iy0), int(ix1), int(iy1)),
+            'bbox': bbox,
             'label': self.current_label.get(),
             'only_ir': bool(self.only_ir.get()),
+            'not_on_ir': bool(self.not_on_ir.get()) and not bool(self.only_ir.get()),
         }
         self.ellipses.append(ann)
         self._unsaved = True
 
-        cx0, cy0 = self._img_to_canvas(int(ix0), int(iy0))
-        cx1, cy1 = self._img_to_canvas(int(ix1), int(iy1))
+        cx0, cy0 = self._img_to_canvas(bbox[0], bbox[1])
+        cx1, cy1 = self._img_to_canvas(bbox[2], bbox[3])
         if self.show_overlay:
             oid = self.canvas.create_oval(
                 cx0, cy0, cx1, cy1,
@@ -1826,7 +2152,15 @@ class VesselAnnotator:
                 dash=self._ellipse_dash(ann),
             )
             self.canvas_ovals.append(oid)
+        if ann['not_on_ir']:
+            self._refresh_ir_panel()
         self._update_status()
+
+    def _new_oval_bbox(self, cx0, cy0, cx1, cy1):
+        x0, y0 = self._canvas_to_img(min(cx0, cx1), min(cy0, cy1))
+        x1, y1 = self._canvas_to_img(max(cx0, cx1), max(cy0, cy1))
+        iw, ih = self.orig_img.size
+        return self._limit_edit_bbox((max(0.0, x0), max(0.0, y0), min(iw - 1.0, x1), min(ih - 1.0, y1)))
 
     # ===================================================== IR localizer ===
 
@@ -1944,12 +2278,18 @@ class VesselAnnotator:
         messagebox.showinfo(
             "View shortcuts",
             "These three views are toggled from the keyboard:\n\n"
-            "T  —  Toggle the vessel overlay on the B-scan on/off.\n\n"
+            "H / T  —  Hide/show the vessel overlay on the B-scan.\n\n"
             "P  —  Toggle the zoomed IR inset. When on, it follows the\n"
             "        cursor and magnifies the IR/en-face view.\n\n"
             "Q  —  Toggle the zoomed annotation inset. When on, it follows\n"
             "        the cursor and magnifies the B-scan with your\n"
-            "        annotations, including the ellipse you are drawing.",
+            "        annotations, including the ellipse you are drawing.\n\n"
+            "Vessel flags (apply to the next ellipse, or to the selected\n"
+            "one in modify mode):\n"
+            "I  —  Only IR: seen on IR, not resolvable on the B-scan\n"
+            "        (dashed outline).\n"
+            "N  —  Not on IR: seen on the B-scan but not on IR (dotted\n"
+            "        outline); a cross marks its position on the IR view.",
         )
 
     def toggle_overlay(self):
@@ -2014,7 +2354,19 @@ class VesselAnnotator:
         iw, ih = self.orig_img.size
 
         normalized = [self._normalize_ellipse(ann) for ann in self.ellipses]
+        lower = self._current_onl_row()
+        if lower is None:
+            messagebox.showerror("ONL boundary unavailable", "The scan was not saved because its ONL depth limit is unavailable.")
+            return ''
+        for ann in normalized:
+            bbox = self._limit_edit_bbox(ann['bbox'])
+            if bbox is None:
+                messagebox.showerror("Oval outside ONL", "Move the oval above the ONL boundary before saving.")
+                return ''
+            ann['bbox'] = bbox
         label_mask = self._build_label_mask_for_annotations((iw, ih), normalized)
+        from ir_bscan_proposals import clip_label_mask_to_onl
+        label_mask = clip_label_mask_to_onl(label_mask, lower)
 
         label_mask_path = self._label_mask_path_for_fname(fname)
         annotation_path = self._annotation_path_for_fname(fname)
@@ -2041,6 +2393,7 @@ class VesselAnnotator:
         bscan_path = self._export_current_annotated_bscan()
         self.existing_mask = label_mask.point(lambda v: 255 if v else 0).convert('L')
         self.ellipses = normalized
+        self._not_on_ir_cache.pop(fname, None)
         self._replace_existing_mask = False
         self._unsaved = False
         self.info_var.set(f"Saved labels → {label_mask_path} | B-scan → {bscan_path}")
@@ -2050,12 +2403,15 @@ class VesselAnnotator:
 
     def _autosave_if_needed(self):
         if self._unsaved:
-            self.save_mask()
+            return bool(self.save_mask())
+        return True
 
     def _leave_current(self):
-        """Store current ellipses in history, then autosave."""
+        """Save current edits, then remember their constrained coordinates."""
+        if not self._autosave_if_needed():
+            return False
         self._ellipse_history[self.idx] = [self._normalize_ellipse(ann) for ann in self.ellipses]
-        self._autosave_if_needed()
+        return True
 
     def _e2e_is_complete(self) -> bool:
         return self._e2e_geo is not None and bool(self.images) and all(
@@ -2069,8 +2425,7 @@ class VesselAnnotator:
         if not e2e_path:
             return None
 
-        e2e_stem = os.path.splitext(os.path.basename(e2e_path))[0]
-        out_dir = os.path.join(ANNOTATIONS_DIR, e2e_stem)
+        out_dir = self.volume_dir
         os.makedirs(out_dir, exist_ok=True)
 
         manifest = {
@@ -2087,6 +2442,9 @@ class VesselAnnotator:
                 bscan_img.size,
                 annotations,
             )
+            if self._onl_surface is not None:
+                from ir_bscan_proposals import clip_label_mask_to_onl
+                label_mask = clip_label_mask_to_onl(label_mask, self._onl_surface[img_idx])
 
             scan_name = f"bscan_{img_idx:04d}"
             overlay_path = os.path.join(out_dir, f"{scan_name}_overlay.jpg")
@@ -2157,9 +2515,35 @@ class VesselAnnotator:
         except Exception as exc:
             self.info_var.set(f"E2E complete, but could not move scan to Done: {exc}")
 
+    def back_to_ir(self):
+        """Edit the IR labels, keeping the current B-scan and its annotations."""
+        if self._e2e_geo is None:
+            return
+        if not self._leave_current():
+            return
+        self.root.withdraw()
+        try:
+            from ir_vessel_label_gui import run_ir_vessel_label_gui
+            confirmed = run_ir_vessel_label_gui(self._e2e_geo['path'])
+        except Exception as exc:
+            self.root.deiconify()
+            messagebox.showerror("Could not open IR editor", str(exc), parent=self.root)
+        else:
+            self.info_var.set(
+                "IR labels updated. Returned to the same B-scan." if confirmed
+                else "Returned to B-scan annotation; saved IR labels kept."
+            )
+        finally:
+            self.root.deiconify()
+            self.root.lift()
+            self._ir_label_mask = self._load_ir_label_mask()
+            self._update_thumbnails()
+            self._redraw()
+            self._update_status()
+
     def save_and_next(self):
-        self.save_mask()
-        self.next_image()
+        if self.save_mask():
+            self.next_image()
 
     def save_all_and_exit(self):
         """Save everything and close the annotator.
@@ -2178,12 +2562,14 @@ class VesselAnnotator:
             f"already saved when you moved past them.",
         ):
             return
-        self._leave_current()
+        if not self._leave_current():
+            return
         self._move_e2e_to_done_if_complete()
         self.root.destroy()
 
     def next_image(self):
-        self._leave_current()
+        if not self._leave_current():
+            return
         next_idx = self._neighbor_idx(+1)
         if next_idx is not None:
             self.idx = next_idx
@@ -2194,7 +2580,8 @@ class VesselAnnotator:
             self._move_e2e_to_done_if_complete()
 
     def prev_image(self):
-        self._leave_current()
+        if not self._leave_current():
+            return
         prev_idx = self._neighbor_idx(-1)
         if prev_idx is not None:
             self.idx = prev_idx
@@ -2270,7 +2657,7 @@ def main():
                 "Reuse the existing annotations?\n\n"
                 "Yes = keep them and edit as needed.\n"
                 "No = restart from scratch: the IR stage opens unlabelled and "
-                "every B-scan opens blank (old masks are replaced as you re-save).",
+                "B-scans start with fresh IR vessel proposals (old masks are replaced as you re-save).",
                 default=messagebox.YES,
                 parent=root,
             )

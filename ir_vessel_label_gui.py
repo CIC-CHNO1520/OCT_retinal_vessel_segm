@@ -23,16 +23,16 @@ from tkinter import ttk, messagebox
 
 import numpy as np
 from PIL import Image, ImageEnhance, ImageTk
-from scipy.ndimage import binary_fill_holes, distance_transform_edt, label as ndi_label, uniform_filter
+from scipy.ndimage import binary_erosion, binary_fill_holes, distance_transform_edt, label as ndi_label, uniform_filter
 from skimage.draw import polygon as sk_polygon
 from skimage.filters import apply_hysteresis_threshold, sato
 from skimage.morphology import closing, dilation, disk, remove_small_objects, skeletonize
 
 from vessel_graph_av import classify_av_graph
+from annotation_paths import ir_output_paths, prepare_volume_outputs
 
 
 BASE_DIR = Path(__file__).resolve().parent
-IR_ANNOTATIONS_DIR = BASE_DIR / "IR_Annotations"
 # Vessel half-widths to look for, in pixels. Covers the thinnest visible
 # capillaries up to the major arcades on a 768px localizer.
 VESSEL_SIGMAS = np.arange(1, 7)
@@ -44,6 +44,13 @@ MIN_LOCAL_VESSELNESS = 0.02
 # Starting position of the `Threshold` / `Min size` sliders. A reopened scan
 # overrides these with whatever it was saved at.
 DEFAULT_THRESHOLD = 0.15
+
+# Continuity prior (vessels are continuous): see vessel_continuity.py, shared
+# with MorphOCT3D's IR vessel threshold step.
+from vessel_continuity import (  # noqa: E402
+    CONTINUITY_ANGLES, CONTINUITY_FLOOR, CONTINUITY_GAIN, CONTINUITY_ITERATIONS,
+    CONTINUITY_LENGTH, _shifted, continuity_boost, continuity_support,
+)
 DEFAULT_MIN_SIZE = 60
 
 # Opacity of the labels drawn over the magnified IR in the `P` zoom inset. The
@@ -72,22 +79,6 @@ LABEL_NAMES = {
 # anything it could not reach from a seed, and what an honest classifier returns
 # rather than guessing.
 UNKNOWN_LABEL = 3
-
-
-def _e2e_stem(e2e_path: str | os.PathLike[str]) -> str:
-    return Path(e2e_path).stem
-
-
-def ir_output_paths(e2e_path: str | os.PathLike[str]) -> dict[str, Path]:
-    stem = _e2e_stem(e2e_path)
-    return {
-        "label_mask": IR_ANNOTATIONS_DIR / f"{stem}_ir_label_mask.png",
-        "vessel_mask": IR_ANNOTATIONS_DIR / f"{stem}_ir_vessel_mask.png",
-        "seed_mask": IR_ANNOTATIONS_DIR / f"{stem}_ir_seed_mask.png",
-        "disc_mask": IR_ANNOTATIONS_DIR / f"{stem}_ir_disc_mask.png",
-        "overlay": IR_ANNOTATIONS_DIR / f"{stem}_ir_overlay.png",
-        "metadata": IR_ANNOTATIONS_DIR / f"{stem}_ir_labels.json",
-    }
 
 
 def load_ir_from_e2e(e2e_path: str | os.PathLike[str]) -> np.ndarray:
@@ -127,7 +118,7 @@ def detect_local_dark_vessels(
     return mask.astype(bool)
 
 
-def dark_vessel_probability(ir: np.ndarray, bg_size: int = 30) -> np.ndarray:
+def dark_vessel_probability(ir: np.ndarray, bg_size: int = 30, continuity: bool = True) -> np.ndarray:
     """Vessel probability: tubular *and* darker than the local background.
 
     This was previously a plain local-darkness z-score. With no shape prior it
@@ -161,7 +152,29 @@ def dark_vessel_probability(ir: np.ndarray, bg_size: int = 30) -> np.ndarray:
     hi = float(np.percentile(prob, 99.9))
     if hi > 0:
         prob = prob / hi
-    return np.clip(prob, 0.0, 1.0).astype(np.float32)
+    prob = np.clip(prob, 0.0, 1.0).astype(np.float32)
+    if continuity:
+        prob = continuity_boost(prob)
+    return prob
+
+
+def threshold_map(
+    shape: tuple[int, int],
+    general: float,
+    roi_mask: np.ndarray | None = None,
+    roi_thresholds: dict | None = None,
+) -> np.ndarray | float:
+    """Per-pixel threshold: `general` everywhere except inside local-threshold ROIs.
+
+    `roi_mask` holds ROI ids (0 = none), `roi_thresholds` maps id -> threshold.
+    Returns the scalar when there is no ROI, so the common case stays cheap.
+    """
+    if roi_mask is None or not roi_thresholds or not np.any(roi_mask):
+        return float(general)
+    thr = np.full(shape, float(general), dtype=np.float32)
+    for roi, value in roi_thresholds.items():
+        thr[roi_mask == int(roi)] = float(value)
+    return thr
 
 
 def filter_small_components(mask: np.ndarray, min_size: int) -> np.ndarray:
@@ -182,8 +195,9 @@ def save_ir_label_outputs(
     params: dict,
     disc_mask: np.ndarray | None = None,
     seed_mask: np.ndarray | None = None,
+    roi_mask: np.ndarray | None = None,
 ) -> dict[str, Path]:
-    IR_ANNOTATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    prepare_volume_outputs(e2e_path, migrate_bscans=False)
     paths = ir_output_paths(e2e_path)
     label = np.clip(label_mask, 0, 3).astype(np.uint8)
     vessel = (label > 0).astype(np.uint8) * 255
@@ -209,6 +223,16 @@ def save_ir_label_outputs(
         Image.fromarray(disc_mask.astype(np.uint8) * 255, "L").save(paths["disc_mask"])
     else:
         paths.pop("disc_mask")
+
+    # Local-threshold ROIs: pixel value = ROI id, thresholds in params
+    # ("local_thresholds"). Removed when none are left so a stale file cannot
+    # come back on reopen.
+    if roi_mask is not None and roi_mask.any():
+        Image.fromarray(np.clip(roi_mask, 0, 255).astype(np.uint8), "L").save(paths["roi_mask"])
+    else:
+        if paths["roi_mask"].exists():
+            paths["roi_mask"].unlink()
+        paths.pop("roi_mask")
 
     ir_rgb = Image.fromarray((np.clip(ir, 0, 1) * 255).astype(np.uint8), "L").convert("RGB")
     overlay = _make_overlay_image(ir_rgb, label)
@@ -240,6 +264,7 @@ class IRVesselLabelGUI:
     def __init__(self, root: tk.Tk, e2e_path: str):
         self.root = root
         self.e2e_path = e2e_path
+        prepare_volume_outputs(e2e_path, migrate_bscans=False)
         self.root.title("IR Vessel Threshold and Artery/Vein Labeling")
 
         self.ir = load_ir_from_e2e(e2e_path)
@@ -596,7 +621,7 @@ class IRVesselLabelGUI:
 #
 # Released only for the lifetime of the window: rcParams is global, and this is
 # a library, not an application.
-_GUI_OWNED_KEYS = {"a", "v", "u", "r", "p", "q", "z", "d"}
+_GUI_OWNED_KEYS = {"a", "v", "u", "r", "p", "q", "z", "d", "t"}
 
 
 @contextmanager
@@ -619,6 +644,7 @@ def _gui_keymap():
 
 
 def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
+    prepare_volume_outputs(e2e_path, migrate_bscans=False)
     import matplotlib
     # The macosx backend defers *every* canvas redraw until the current mouse
     # drag ends, so a stroke and the zoom insets only appear on release -- no
@@ -664,6 +690,24 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     except (TypeError, ValueError):
         init_threshold, init_min_size = DEFAULT_THRESHOLD, DEFAULT_MIN_SIZE
 
+    # Local-threshold ROIs (ids in the PNG, thresholds in the metadata).
+    roi_mask = np.zeros(ir.shape, dtype=np.uint8)
+    roi_thresholds: dict[int, float] = {}
+    if not restart and paths["roi_mask"].exists():
+        try:
+            loaded_roi = Image.open(paths["roi_mask"]).convert("L")
+            if loaded_roi.size != (ir.shape[1], ir.shape[0]):
+                loaded_roi = loaded_roi.resize((ir.shape[1], ir.shape[0]), Image.NEAREST)
+            saved_thr = {int(k): float(v) for k, v in (saved_params.get("local_thresholds") or {}).items()}
+            loaded = np.asarray(loaded_roi, dtype=np.uint8)
+            for roi in np.unique(loaded):
+                if roi and int(roi) in saved_thr:
+                    roi_mask[loaded == roi] = roi
+                    roi_thresholds[int(roi)] = saved_thr[int(roi)]
+        except (OSError, ValueError, TypeError):
+            roi_mask[:] = 0
+            roi_thresholds = {}
+
     saved_label = None if restart else _load_u8(paths["label_mask"])
     saved_seeds = None if restart else _load_u8(paths["seed_mask"])
 
@@ -693,7 +737,9 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             # Only for saves that carry a seed file: older ones baked the seed
             # brush discs into the mask, and those bumps would come back as
             # phantom vessel.
-            auto_at_save = filter_small_components(prob >= init_threshold, init_min_size)
+            auto_at_save = filter_small_components(
+                prob >= threshold_map(ir.shape, init_threshold, roi_mask, roi_thresholds), init_min_size
+            )
             mask_added = (saved_label > 0) & ~auto_at_save
     manual_erased = np.zeros(ir.shape, dtype=bool)
     # Optic disc: a freeform region held out of the vessel mask entirely. The
@@ -724,6 +770,14 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
         "keep_manual": True,
         "brush_size": 15,
         "local_radius": 80,
+        # Local-threshold ROI the `ROI thr` slider currently drives (0 = none),
+        # and whether the stroke in flight erases ROI instead of painting it.
+        "active_roi": 0,
+        # Outline of the local-threshold ROI being drawn (None when no drag),
+        # the panel it is drawn on, and whether it cuts instead of adds.
+        "roi_pts": None,
+        "roi_axis": None,
+        "roi_subtract": False,
         "snap_radius": 14,
         "bridge_radius": 3,
         "mouse_pressed": False,
@@ -746,13 +800,16 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             else "Mark artery/vein/unknown seed points or segments, then press A/V apply."
         ),
     }
-    undo_stack: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    undo_stack: list[tuple] = []
 
     def _threshold_region(region: np.ndarray, threshold: float, min_size: int) -> np.ndarray:
         return filter_small_components((prob >= float(threshold)) & region, int(min_size))
 
     def _auto_mask() -> np.ndarray:
-        return _threshold_region(np.ones(ir.shape, dtype=bool), state["general_threshold"], state["general_min_size"])
+        # Thresholded in one pass with a per-pixel threshold so a vessel running
+        # across an ROI border stays one component for `Min size`.
+        thr = threshold_map(ir.shape, state["general_threshold"], roi_mask, roi_thresholds)
+        return filter_small_components(prob >= thr, int(state["general_min_size"]))
 
     def _combined_mask(seed_marks: bool = True) -> np.ndarray:
         """Which pixels are vessel.
@@ -855,6 +912,9 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
                 label_graph.copy(),
                 mask_added.copy(),
                 disc_mask.copy(),
+                roi_mask.copy(),
+                dict(roi_thresholds),
+                int(state["active_roi"]),
             )
         )
         if len(undo_stack) > 50:
@@ -1219,11 +1279,18 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     plt.colorbar(prob_im, ax=ax_prob, fraction=0.046, pad=0.04)
     mask_im = ax_mask.imshow(_make_rgba(_combined_mask()), aspect="equal", origin="upper")
     ax_mask.set_title("Vessel mask", fontsize=9)
+    # Local-threshold ROIs: filled on the probability map (where they are
+    # drawn), outlined on the mask (where their effect shows).
+    roi_prob_im = ax_prob.imshow(np.zeros((*ir.shape, 4), dtype=np.float32), aspect="equal",
+                                 origin="upper", zorder=3, interpolation="nearest")
+    roi_mask_im = ax_mask.imshow(np.zeros((*ir.shape, 4), dtype=np.float32), aspect="equal",
+                                 origin="upper", zorder=3, interpolation="nearest")
     (preview_dot,) = ax_mask.plot([], [], "co", ms=5, alpha=0.95, zorder=5)
     # Live optic disc outline. One artist per panel because the disc can be
     # drawn on whichever panel shows it best -- the rim is clearest on the IR,
     # but its false vessels are clearest on the mask.
     disc_lines = {ax: ax.plot([], [], "-", color="#F1C40F", lw=1.4, alpha=0.95, zorder=6)[0] for ax in axes}
+    roi_lines = {ax: ax.plot([], [], "-", color="#00FFE1", lw=1.8, alpha=1.0, zorder=7)[0] for ax in axes}
     ir_zoom_ax = ax_ir.inset_axes([0.70, 0.04, 0.27, 0.27])
     mask_zoom_ax = ax_mask.inset_axes([0.70, 0.04, 0.27, 0.27])
     for zax in (ir_zoom_ax, mask_zoom_ax):
@@ -1239,7 +1306,7 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     ax_sl_ir = fig.add_axes([0.18, 0.30, 0.62, 0.025])
     sl_ir = RangeSlider(ax_sl_ir, "IR contrast", 0.0, 1.0, valinit=(0.0, 1.0))
     ax_sl_thr = fig.add_axes([0.18, 0.24, 0.62, 0.025])
-    sl_thr = Slider(ax_sl_thr, "Threshold", 0.03, 0.60, valinit=state["general_threshold"], valstep=0.01)
+    sl_thr = Slider(ax_sl_thr, "Threshold", 0.03, 0.80, valinit=state["general_threshold"], valstep=0.01)
     ax_sl_size = fig.add_axes([0.18, 0.18, 0.62, 0.025])
     sl_size = Slider(ax_sl_size, "Min size (px)", 0, 300, valinit=state["general_min_size"], valstep=1)
 
@@ -1253,6 +1320,8 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     # Second row: the gap after "A/V apply" belongs to the brush slider's label,
     # so the disc button goes under the mode row rather than crowding into it.
     ax_btn_disc = fig.add_axes([0.16, 0.068, 0.062, 0.028])
+    ax_btn_roi = fig.add_axes([0.232, 0.068, 0.075, 0.028])
+    ax_sl_roi = fig.add_axes([0.61, 0.035, 0.12, 0.025])
     ax_sl_brush = fig.add_axes([0.61, 0.115, 0.12, 0.025])
     ax_sl_local = fig.add_axes([0.61, 0.075, 0.12, 0.025])
     # Ends well short of the shortcut box at 0.876. It used to run flush into it,
@@ -1266,6 +1335,8 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     btn_rf = Button(ax_btn_rf, "A/V apply", color="#5D6DFF", hovercolor="#8592FF")
     btn_disc = Button(ax_btn_disc, "Optic disc", color="#F2F3F4", hovercolor="#F7DC6F")
     btn_disc.label.set_fontsize(6.5)
+    btn_roi = Button(ax_btn_roi, "Local thr (T)", color="#F2F3F4", hovercolor="#76D7C4")
+    btn_roi.label.set_fontsize(6.5)
     for b in (btn_erase_all, btn_erase_manual, btn_seed):
         b.label.set_fontsize(6.5)
     btn_seed.label.set_color("white")
@@ -1274,6 +1345,8 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     btn_erase_manual.label.set_fontsize(6)
     sl_brush = Slider(ax_sl_brush, "Brush (px)", 1, 60, valinit=state["brush_size"], valstep=2)
     sl_local = Slider(ax_sl_local, "Local (px)", 20, 240, valinit=state["local_radius"], valstep=1)
+    sl_roi = Slider(ax_sl_roi, "ROI thr", 0.03, 0.80, valinit=state["general_threshold"], valstep=0.01)
+    sl_roi.label.set_fontsize(7)
     label_radio = RadioButtons(ax_labels, ("Artery", "Vein", "Unknown"), active=0)
     for txt in label_radio.labels:
         txt.set_fontsize(7)
@@ -1299,6 +1372,8 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
         ("L-drag / R-click", "mark / remove seed"),
         ("R", "A/V apply"),
         ("D", "optic disc (freeform)"),
+        ("T", "local-threshold ROI outline"),
+        ("shift+T-drag", "cut ROI back"),
         ("shift+drag", "cut back the disc"),
         ("↑ / ↓", "brush + eraser size"),
         ("shift+brush", "relabel crossings"),
@@ -1313,7 +1388,7 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     # instead needs a font small enough to vanish once the 21x9in figure is
     # scaled down into a real window.
     for i, (key, meaning) in enumerate(_HELP_ROWS):
-        y = 0.855 - i * 0.079
+        y = 0.855 - i * (0.79 / max(1, len(_HELP_ROWS) - 1))
         ax_help.text(0.05, y, key, fontsize=6.2, fontweight="bold", family="monospace",
                      ha="left", va="center", color="#1A5276", transform=ax_help.transAxes)
         ax_help.text(0.46, y, meaning, fontsize=6.0, ha="left", va="center",
@@ -1366,6 +1441,7 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             "erase_manual": (btn_erase_manual, "#D68910"),
             "seed": (btn_seed, "#1E8449"),
             "disc": (btn_disc, "#B7950B"),
+            "roi": (btn_roi, "#148F77"),
         }
         for mode, (button, color) in colors.items():
             active = state["edit_mode"] == mode
@@ -1373,9 +1449,33 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             button.ax.set_facecolor(color if active else "#F2F3F4")
             button.label.set_color("white" if active else "black")
 
+    def _refresh_roi_overlay():
+        fill = np.zeros((*ir.shape, 4), dtype=np.float32)
+        edge = np.zeros((*ir.shape, 4), dtype=np.float32)
+        if roi_mask.any():
+            fill[roi_mask > 0] = [0.0, 1.0, 0.88, 0.14]
+            fill[roi_mask == state["active_roi"]] = [0.0, 1.0, 0.88, 0.26]
+            for roi in roi_thresholds:
+                part = roi_mask == roi
+                border = dilation(part & ~binary_erosion(part), disk(1))
+                colour = [0.0, 1.0, 0.88, 1.0] if roi == state["active_roi"] else [0.0, 0.75, 0.66, 0.9]
+                fill[border] = colour
+                edge[border] = colour
+        roi_prob_im.set_data(fill)
+        roi_mask_im.set_data(edge)
+        if roi_thresholds:
+            parts = "  ".join(
+                f"{'▶' if roi == state['active_roi'] else ''}#{roi}={thr:.2f}"
+                for roi, thr in sorted(roi_thresholds.items())
+            )
+            ax_prob.set_title(f"IR vessel probability  ·  local thr {parts}", fontsize=8)
+        else:
+            ax_prob.set_title("IR vessel probability", fontsize=9)
+
     def _refresh_mask(reposition: bool = False):
         combined = _combined_mask()
         mask_im.set_data(_make_rgba(combined))
+        _refresh_roi_overlay()
         manual_note = ""
         if label_manual.any() or manual_erased.any():
             manual_note = (
@@ -1542,12 +1642,112 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     sl_brush.on_changed(lambda val: state.update({"brush_size": max(1, int(val))}))
     sl_local.on_changed(lambda val: (state.update({"local_radius": max(20, int(val))}), _refresh_mask()))
 
+    def _on_roi_slider(val):
+        if state["updating_sliders"]:
+            return
+        roi = state["active_roi"]
+        if roi and roi in roi_thresholds:
+            if float(val) != roi_thresholds[roi]:
+                roi_thresholds[roi] = float(val)
+                _invalidate_graph("Local threshold changed - press A/V apply (R) to reclassify.")
+                _refresh_mask()
+        else:
+            state["message"] = (
+                f"No local ROI selected: press T (Local thr) and draw an outline on the probability map - "
+                f"it will use ROI thr = {float(val):.2f}."
+            )
+            _refresh_mask()
+
+    sl_roi.on_changed(_on_roi_slider)
+
+    def _set_roi_slider(value: float):
+        state["updating_sliders"] = True
+        try:
+            sl_roi.set_val(float(value))
+        finally:
+            state["updating_sliders"] = False
+
+    def _select_roi(roi: int):
+        state["active_roi"] = int(roi)
+        if roi in roi_thresholds:
+            _set_roi_slider(roi_thresholds[roi])
+
+    def _clear_roi_drag():
+        state["roi_pts"] = None
+        state["roi_axis"] = None
+        state["roi_subtract"] = False
+        for line in roi_lines.values():
+            line.set_data([], [])
+
+    def _update_roi_line():
+        pts = state["roi_pts"]
+        if not pts:
+            return
+        cols = [p[0] for p in pts] + [pts[0][0]]
+        rows = [p[1] for p in pts] + [pts[0][1]]
+        # Shown on every panel, so the area is visible where its effect is.
+        for line in roi_lines.values():
+            line.set_data(cols, rows)
+
+    def _commit_roi_outline() -> bool:
+        """Fill the dragged outline into an ROI (or cut it out with shift).
+
+        An outline starting inside an existing ROI grows that ROI; one starting
+        outside creates a new ROI with the current `ROI thr` value. A plain click
+        (no outline) inside an ROI selects it.
+        """
+        pts = state["roi_pts"]
+        subtract = state["roi_subtract"]
+        start_col, start_row = pts[0] if pts else (-1, -1)
+        inside = 0 <= start_row < ir.shape[0] and 0 <= start_col < ir.shape[1]
+        under = int(roi_mask[start_row, start_col]) if inside else 0
+        _clear_roi_drag()
+        if not pts or len(pts) < 3:
+            if under:
+                _select_roi(under)
+                state["message"] = f"Local ROI #{under} selected - move 'ROI thr'."
+                return True
+            return False
+        rows = np.array([p[1] for p in pts], dtype=float)
+        cols = np.array([p[0] for p in pts], dtype=float)
+        rr, cc = sk_polygon(rows, cols, shape=ir.shape)
+        if len(rr) == 0:
+            return False
+        if subtract:
+            roi_mask[rr, cc] = 0
+            for roi in list(roi_thresholds):
+                if not (roi_mask == roi).any():
+                    del roi_thresholds[roi]
+            if state["active_roi"] not in roi_thresholds:
+                state["active_roi"] = 0
+            state["message"] = "Local ROI cut back."
+        else:
+            target = under
+            if not target:
+                used = set(roi_thresholds) | {int(v) for v in np.unique(roi_mask) if v}
+                target = next((i for i in range(1, 256) if i not in used), 0)
+                if not target:
+                    state["message"] = "255 local-threshold ROIs already - grow or cut one."
+                    return False
+                # A new ROI takes the slider's current value, so a threshold set
+                # before drawing applies at once.
+                roi_thresholds[target] = float(sl_roi.val)
+            roi_mask[rr, cc] = target
+            _select_roi(target)
+            state["message"] = (
+                f"Local ROI #{target} (thr {roi_thresholds[target]:.2f}): move 'ROI thr' to show / hide "
+                "vessels inside it. Outline from inside an ROI grows it; shift+drag cuts; click selects."
+            )
+        _invalidate_graph("Local-threshold ROI changed - press A/V apply (R) to reclassify.")
+        return True
+
     def _set_mode(mode: str):
         state["edit_mode"] = None if state["edit_mode"] == mode else mode
         state["last_seed_xy"] = None
         _clear_preview()
         # Leaving disc mode mid-drag must not leave a stray outline on screen.
         _clear_disc_drag()
+        _clear_roi_drag()
         _sync_mode_buttons()
         fig.canvas.draw_idle()
 
@@ -1555,6 +1755,8 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
     btn_erase_manual.on_clicked(lambda _e: _set_mode("erase_manual"))
     btn_seed.on_clicked(lambda _e: _set_mode("seed"))
     btn_disc.on_clicked(lambda _e: _set_mode("disc"))
+    btn_roi.on_clicked(lambda _e: _set_mode("roi"))
+
     btn_rf.on_clicked(_apply_av_graph)
 
     def _on_label(label: str):
@@ -1618,6 +1820,13 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             state["disc_subtract"] = bool("shift" in (getattr(event, "key", "") or ""))
             _update_disc_line()
             fig.canvas.draw_idle()
+        elif state["edit_mode"] == "roi":
+            _push_undo()
+            state["roi_pts"] = [(col, row)]
+            state["roi_axis"] = event.inaxes
+            state["roi_subtract"] = bool("shift" in (getattr(event, "key", "") or ""))
+            _update_roi_line()
+            fig.canvas.draw_idle()
         elif state["edit_mode"] == "seed":
             _push_undo()
             _mark_seed_at(col, row, recover=True)
@@ -1672,6 +1881,15 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
         elif state["edit_mode"] in {"erase_all", "erase_manual"} and event.inaxes in axes:
             _free_brush(int(round(event.xdata)), int(round(event.ydata)))
             _refresh_mask(reposition=True)
+        elif state["edit_mode"] == "roi":
+            if state["roi_pts"] is None or event.inaxes is not state["roi_axis"]:
+                return
+            col = int(round(event.xdata))
+            row = int(round(event.ydata))
+            if np.hypot(col - state["roi_pts"][-1][0], row - state["roi_pts"][-1][1]) >= 2:
+                state["roi_pts"].append((col, row))
+                _update_roi_line()
+                fig.canvas.draw_idle()
 
     def _on_release(event):
         if state["edit_mode"] == "disc" and state["disc_pts"] is not None:
@@ -1682,6 +1900,13 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
                 _invalidate_graph("Optic disc updated - press A/V apply (R) to reclassify.")
                 _refresh_mask()
             else:
+                fig.canvas.draw_idle()
+        if state["edit_mode"] == "roi" and state["roi_pts"] is not None:
+            if _commit_roi_outline():
+                _refresh_mask()
+            else:
+                if undo_stack:
+                    undo_stack.pop()
                 fig.canvas.draw_idle()
         state["mouse_pressed"] = False
         state["last_seed_xy"] = None
@@ -1714,12 +1939,15 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
                 "unknown": int((rf_seed_mask == 3).sum()),
             },
             "optic_disc_masked_px": int(disc_mask.sum()),
+            # ROI id -> threshold; ids are the pixel values of *_ir_roi_threshold.png.
+            "local_thresholds": {str(k): float(v) for k, v in sorted(roi_thresholds.items())},
             "optic_disc": "freeform region held out of the vessel mask; saved separately as *_ir_disc_mask.png",
             "probability": "local IR darkness probability with random-forest correction from manual seeds",
             "point_labeling": "mark artery/vein/unknown seed points or segments on the IR, probability, or mask panel, then press A/V apply",
             "seed_labeling": "mark artery/vein/unknown seed points or segments, then run random-forest correction",
         }
-        save_ir_label_outputs(e2e_path, ir, out, params, disc_mask=disc_mask, seed_mask=rf_seed_mask)
+        save_ir_label_outputs(e2e_path, ir, out, params, disc_mask=disc_mask, seed_mask=rf_seed_mask,
+                              roi_mask=roi_mask)
         state["done"] = True
         plt.close(fig)
 
@@ -1732,15 +1960,21 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             _on_confirm()
         elif event.key == "z":
             if undo_stack:
-                old_label, old_erased, old_seed, old_graph, old_added, old_disc = undo_stack.pop()
+                (old_label, old_erased, old_seed, old_graph, old_added, old_disc,
+                 old_roi, old_roi_thr, old_active) = undo_stack.pop()
                 np.copyto(label_manual, old_label)
                 np.copyto(manual_erased, old_erased)
                 np.copyto(rf_seed_mask, old_seed)
                 np.copyto(label_graph, old_graph)
                 np.copyto(mask_added, old_added)
                 np.copyto(disc_mask, old_disc)
+                np.copyto(roi_mask, old_roi)
+                roi_thresholds.clear()
+                roi_thresholds.update(old_roi_thr)
+                _select_roi(old_active if old_active in roi_thresholds else 0)
                 state["last_seed_xy"] = None
                 _clear_disc_drag()
+                _clear_roi_drag()
                 _clear_preview()
                 _refresh_mask()
         elif event.key == "escape":
@@ -1768,6 +2002,8 @@ def run_ir_vessel_label_gui(e2e_path: str, restart: bool = False) -> bool:
             _apply_av_graph()
         elif event.key in ("d", "D"):
             _set_mode("disc")
+        elif event.key in ("t", "T"):
+            _set_mode("roi")
         elif event.key in ("up", "down"):
             # Resize the brush/eraser from the keyboard: the slider is across the
             # figure from the cursor, and sizing is something you want to do with
