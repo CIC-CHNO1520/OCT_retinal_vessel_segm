@@ -58,6 +58,8 @@ Use this first window to create labels on the IR localizer before B-scan annotat
 - `IR contrast`: two-handle display range slider for the IR panel.
 - `Threshold`: global vessel probability threshold for the automatic background mask.
 - `Min size (px)`: connected components smaller than this are removed from the automatic background mask.
+- `Local thr` (`T`) and `ROI thr`: draw a freehand outline on any panel to give that region its own threshold (the `ROI thr` slider, up to 0.80). An outline started inside an ROI grows it, `Shift` cuts it back, a click selects it. ROIs are saved as `*_ir_roi_threshold.png` and reloaded when you reopen the scan.
+- The probability map includes a continuity prior: vessels are continuous, so pixels lying between two strong vessel pixels along the same direction are raised, bridging short gaps without growing isolated specks.
 - `Mark seed`: left-click or drag to mark artery/vein/unknown seed points or segments that anchor the vessel tree. Right-click directly on a seed to remove that seed without erasing the underlying vessel. If you click where no vessel was detected, the threshold is lowered *locally* to recover the vessel you are pointing at (it will not invent one on empty retina).
 - `Eraser`: click the button to enter erase mode, then click or drag on the image to brush away part of the vessel mask (and any labels on it). Erased pixels disappear from the mask panel.
 - `Restore mask`: brush back the automatic mask, discarding your edits under the cursor.
