@@ -11,12 +11,8 @@ For step-by-step annotation instructions, see [USER_GUIDE.md](USER_GUIDE.md).
 - `train_unet.py` - Attention U-Net training script.
 - `test_unet.py` - model inference and overlay generation.
 - `vessel_graph_av.py` - vessel-graph artery/vein classification (segment features + topological seed propagation).
-- `ir_vessel_segmentation.py` - classical IR vessel segmentation workflow.
 - `ir_vessel_segmentation_dl.py` - deep-learning IR vessel segmentation workflow.
-- `ir_av_preseed.py` - pre-seed the IR labeling GUI with artery/vein predictions from the lateral model (see [Pre-seeding artery/vein](#pre-seeding-arteryvein)).
 - `axial_vessel_detection.py` - classical axial OCT vessel detection workflow.
-- `axial_vessel_detection_dl.py` - deep-learning axial OCT vessel detection workflow.
-- `registration_manual_check.py` - manual B-scan to IR correspondence checker.
 
 ## Expected Data Layout
 
@@ -62,36 +58,6 @@ python annotate_vessels.py
 ```
 
 This opens a first-stage IR vessel labeling window before the B-scan annotation window. It shows synchronized IR image, vessel probability, and vessel mask panels with `IR contrast`, `Threshold`, `Min size`, `Mark seed`, `A/V apply`, `Erase all`, `Erase manual correction`, `Optic disc`, `Brush`, `Keep manual corrections`, and `Confirm` controls. A `Shortcuts` box in the lower right lists every key binding; `↑`/`↓` resize the brush and eraser without leaving the vessel you are working on. Select artery, vein, or unknown, then left-click or drag to mark vessel seeds on the IR image, probability panel, or vessel mask; right-click a seed to remove it without erasing the vessel. Press `A/V apply` or `R` to classify the whole vessel tree from those seeds. The candidate mask bridges close paired edges from hollow-looking vessels before skeletonization.
-
-### Pre-seeding artery/vein
-
-`models/unet_ir_selftrain.pth` is a 3-class model (background / artery / vein): it is
-pretrained on CHASE+DRIVE vessel masks, then fine-tuned on RAVIR. `ir_vessel_segmentation_dl`
-merges artery and vein into one mask because the OCT pipeline only wants geometry.
-`ir_av_preseed.py` keeps the classes apart and writes them to `IR_Annotations/` as
-*seeds*, so the GUI opens with the tree pre-classified and `A/V apply` grows it:
-
-```bash
-python ir_av_preseed.py Dataset/scan.E2E --dry-run --preview qc.png   # look first
-python ir_av_preseed.py Dataset/scan.E2E                              # then write
-```
-
-**This does not currently work on the 30° Heidelberg E2E localizers in `Dataset/`.**
-The model's vessel *geometry* transfers, but its artery/vein head collapses: on
-`BAXmar_OD_...horizontal_9.E2E` it labels ~84% of vessel pixels vein and yields 18
-confident artery pixels against 16412 vein, where on RAVIR it splits a healthy 40-56%
-artery. Known non-causes, each tested and ruled out: intensity/contrast (histogram
-matching and CLAHE do not recover arteries), optic-disc centring (disc-free crops of
-RAVIR still classify fine), and physical scale (RAVIR's burnt-in bar measures
-200 µm / 17 px = 11.8 µm/px against the localizer's 0.0390625°/px = 11.3 µm/px -- they
-already agree). Upsampling the localizer ~3x does rebalance the output, but there is no
-A/V ground truth for these scans, so a balanced split is not evidence of a correct one.
-
-`ir_av_preseed.py` therefore refuses to write when the artery/vein split is degenerate
-(see `MIN_CLASS_SHARE`) rather than seeding a whole tree with the wrong class -- a wrong
-seed propagates on `A/V apply` and has to be *noticed* before it can be undone, whereas
-an unlabelled vessel just costs a click. Label these scans by hand for now; the route to
-making this work is fine-tuning on your own labelled localizers, which the GUI produces.
 
 ### Vessel detection
 
