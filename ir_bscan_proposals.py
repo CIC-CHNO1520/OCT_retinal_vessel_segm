@@ -54,15 +54,37 @@ def clip_label_mask_to_onl(mask, onl_lower: np.ndarray):
     return Image.fromarray(values)
 
 
+REPO_DIR = Path(__file__).resolve().parent
+# Copies of the MorphOCT3D modules used here, so a clone runs on its own
+# (see morphoct_vendor/README.md). The retinal layer weights are in Weights/
+# (Git LFS).
+VENDORED_MORPHOCT = REPO_DIR / "morphoct_vendor"
+LAYER_WEIGHTS = REPO_DIR / "Weights" / "weights_retinal_segm.pt"
+
+
+def morphoct_root() -> Path:
+    """MorphOCT3D code to import: $MORPHOCT_ROOT, else a live sibling
+    ../MorphOCT3D (so edits there apply at once), else the vendored copy."""
+    env = os.environ.get("MORPHOCT_ROOT")
+    if env:
+        return Path(env)
+    sibling = REPO_DIR.parent / "MorphOCT3D"
+    if (sibling / "Master_run.py").exists():
+        return sibling
+    return VENDORED_MORPHOCT
+
+
 def _add_morphoct_paths() -> None:
-    root = Path(os.environ.get(
-        "MORPHOCT_ROOT", Path(__file__).resolve().parent.parent / "MorphOCT3D",
-    ))
+    root = morphoct_root()
     for folder in (root, root / "0_shared", root / "2_vessels", root / "3_retina_layers"):
         if not folder.is_dir():
             raise RuntimeError(f"MorphOCT3D folder not found: {folder}")
         if str(folder) not in sys.path:
             sys.path.insert(0, str(folder))
+    # The repository's own copy of the layer weights; MorphOCT3D's find_checkpoint
+    # reads this variable first, so a sibling's Weights/ is only the fallback.
+    if LAYER_WEIGHTS.exists() and LAYER_WEIGHTS.stat().st_size > 1_000_000:
+        os.environ.setdefault("MORPHOCT_LAYER_CHECKPOINT", str(LAYER_WEIGHTS))
 
 
 def filename_pixel_scale(e2e_path: str | Path, image_width: int) -> tuple[float, float]:

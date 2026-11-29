@@ -12,12 +12,16 @@ IR_Annotations/
 Done/
 
 # Trained weights, checkpoints, and generated training outputs
-checkpoints/
+checkpoints/*
 checkpoints_artery_vein/
-models/
+models/*
 *.pth
 *.pt
 *.ckpt
+# ...except the weights the tools need, stored with Git LFS (.gitattributes)
+!checkpoints/best_model.pth
+!models/unet_ir_selftrain.pth
+!Weights/weights_retinal_segm.pt
 ~$*.docx
 
 # Local environments and notebooks

@@ -20,7 +20,7 @@ For step-by-step annotation instructions, see [USER_GUIDE.md](USER_GUIDE.md).
 
 ## Expected Data Layout
 
-Local datasets, checkpoints, generated annotations, and trained weights are intentionally kept out of version control. Place or generate them under the project root as needed:
+Local datasets and generated annotations are kept out of version control. The three model weights the tools need are in Git LFS (see Setup); other checkpoints stay local. Place or generate the rest under the project root as needed:
 
 - `Dataset/` - source Heidelberg `.E2E` scans for annotation.
 - `Annotations/<E2E name>/` - per-volume output folder, created when the scan is opened. Contains `IR_Annotations/`, `masks/`, and `Annotated_Bscan/`.
@@ -28,14 +28,20 @@ Local datasets, checkpoints, generated annotations, and trained weights are inte
 - `OCT_Dataset_axial/Test/` - test B-scans.
 - `OCT_Dataset_axial/Test/predictions/` - inference overlays and predictions.
 - `Done/` - completed `.E2E` scans moved after all B-scans are saved.
-- `checkpoints/` - existing MorphOCT3D-compatible checkpoints; left untouched by the artery/vein training workflow.
+- `checkpoints/` - MorphOCT3D-compatible checkpoints; `best_model.pth` (B-scan vessel U-Net) is in Git LFS, the others stay local. Left untouched by the artery/vein training workflow.
 - `checkpoints_artery_vein/` - new multiclass artery/vein/unknown checkpoints.
-- `models/` - trained IR/lateral model weights.
+- `models/` - trained IR/lateral model weights; `unet_ir_selftrain.pth` (IR vessel U-Net) is in Git LFS.
+- `Weights/weights_retinal_segm.pt` - retinal layer model (ILM/ONL limits), in Git LFS.
+- `morphoct_vendor/` - copies of the MorphOCT3D modules this repository uses (see its README).
 - `Fundus_IR_dataset_lateral/` - optional fundus/IR data for lateral model training.
 
 ## Setup
 
 ```bash
+brew install git-lfs        # once per machine (or see git-lfs.com)
+git lfs install             # once per machine
+git clone git@github.com:CIC-CHNO1520/OCT_retinal_vessel_segm.git   # pulls the weights
+# in an existing clone: git lfs pull
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -43,7 +49,9 @@ pip install -r requirements.txt
 
 Some workflows use optional packages such as `eyepy`, PyTorch, or scientific-image dependencies. Install any missing package reported by the command you are running.
 
-Vessel fitting and the ONL depth limit also use the existing MorphOCT3D code. Keep its folder alongside this repository, or set `MORPHOCT_ROOT` to its location. The retinal layer model uses `MorphOCT3D/Weights/weights_retinal_segm.pt`; B-scan vessel fitting uses this repository's `checkpoints/best_model.pth`. These model files remain local and are not included in Git.
+Vessel fitting and the ONL depth limit use MorphOCT3D code, which is vendored in `morphoct_vendor/`, so the repository runs on its own. If `MORPHOCT_ROOT` is set, or a `MorphOCT3D` folder sits next to this repository, that live copy is used instead. The retinal layer model is `Weights/weights_retinal_segm.pt` and B-scan vessel fitting uses `checkpoints/best_model.pth`, both from Git LFS.
+
+The B-scan pixel size is read from the filename (e.g. `_6mm_`); when the name has none, it comes from the E2E scan length in degrees at 0.29 mm/deg (an assumed emmetropic eye).
 
 ## Quick Start
 
