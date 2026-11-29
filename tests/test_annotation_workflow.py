@@ -276,6 +276,18 @@ class AnnotationWorkflowTests(unittest.TestCase):
         annotator._bscan_x_to_ir_xy = Mock(side_effect=lambda x: (x * 5.0, 50.0))
         self.assertEqual(annotator._not_on_ir_ir_points(), [(25.0, 50.0, 'v', True)])
 
+    def test_ir_continuity_bridges_gap_but_not_isolated_speck(self):
+        from ir_vessel_label_gui import continuity_boost
+        prob = np.zeros((60, 80), np.float32)
+        prob[30, 5:35] = 0.8       # vessel ...
+        prob[30, 41:75] = 0.8      # ... with a 6 px gap
+        prob[10, 40] = 0.9         # isolated speck
+        out = continuity_boost(prob)
+        self.assertGreater(out[30, 38], 0.3)
+        self.assertLess(out[10, 30:39].max(), 0.05)
+        self.assertLess(out[5:8, 38].max(), 0.05)
+        self.assertTrue(np.all(out >= prob))
+
     def test_navigation_history_uses_saved_onl_constrained_coordinates(self):
         annotator=app.VesselAnnotator.__new__(app.VesselAnnotator)
         annotator.idx=0

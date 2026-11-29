@@ -14,6 +14,7 @@ IR_SUFFIXES = {
     "vessel_mask": "ir_vessel_mask.png",
     "seed_mask": "ir_seed_mask.png",
     "disc_mask": "ir_disc_mask.png",
+    "roi_mask": "ir_roi_threshold.png",
     "overlay": "ir_overlay.png",
     "metadata": "ir_labels.json",
 }
