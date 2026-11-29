@@ -236,11 +236,12 @@ class VesselAnnotator:
         self._onl_surface = None
         self._vessel_prob_cache = {}
         self._proposal_pixel_um = None
+        self._pixel_scale_source = None
         self._proposal_error = None
         if self._e2e_geo is not None:
             try:
-                from ir_bscan_proposals import filename_pixel_scale
-                self._proposal_pixel_um = filename_pixel_scale(e2e_path, self._e2e_geo['x_count'])
+                from ir_bscan_proposals import pixel_scale
+                self._proposal_pixel_um, self._pixel_scale_source = pixel_scale(e2e_path, self._e2e_geo['x_count'])
             except (ImportError, OSError, ValueError, RuntimeError):
                 pass
         self._build_ui()
@@ -806,9 +807,10 @@ class VesselAnnotator:
             self.info_var.set("An E2E volume is required to enforce the model's ONL limit.")
             return False
         try:
-            from ir_bscan_proposals import filename_pixel_scale, load_retinal_boundaries
+            from ir_bscan_proposals import load_retinal_boundaries, pixel_scale
             if self._proposal_pixel_um is None:
-                self._proposal_pixel_um = filename_pixel_scale(self._e2e_geo['path'], self._e2e_geo['x_count'])
+                self._proposal_pixel_um, self._pixel_scale_source = pixel_scale(
+                    self._e2e_geo['path'], self._e2e_geo['x_count'])
             self.info_var.set("Preparing ILM and ONL boundaries with your retinal layer model…")
             self.root.config(cursor='watch')
             self.root.update_idletasks()
@@ -2018,9 +2020,19 @@ class VesselAnnotator:
                 x1, y1, x2, y2 = self._ellipse_bbox(self.ellipses[hit])
                 click_ix, click_iy = self._canvas_to_img(event.x, event.y)
                 self._move_offset = (click_ix - (x1 + x2) / 2, click_iy - (y1 + y2) / 2)
-            else:
-                self._edit_action = None
-                self._move_idx = -1
+                return
+            # Empty space: deselect and draw a new ellipse. Scans with IR
+            # proposals open in modify mode, and without this there was no way
+            # to add a vessel the proposals missed short of leaving the mode.
+            self._edit_action = None
+            self._move_idx = -1
+            self._drag_start_canvas = (event.x, event.y)
+            self._drag_item = self.canvas.create_oval(
+                event.x, event.y, event.x, event.y,
+                outline=LABELS[self.current_label.get()]['color'],
+                width=2,
+                dash=self._ellipse_dash({'only_ir': self.only_ir.get(), 'not_on_ir': self.not_on_ir.get()}) or (6, 3),
+            )
             return
 
         hit = self._hit_ellipse(event.x, event.y)

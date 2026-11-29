@@ -80,6 +80,38 @@ def filename_pixel_scale(e2e_path: str | Path, image_width: int) -> tuple[float,
     return float(lateral), AXIAL_PIXEL_UM
 
 
+# Fallback when the filename carries no scale: Heidelberg stores B-scan
+# positions in visual degrees, converted with a standard emmetropic eye.
+MM_PER_DEGREE = 0.29
+
+
+def e2e_pixel_scale(e2e_path: str | Path, image_width: int) -> tuple[float, float]:
+    """Lateral µm per stored pixel from the E2E scan geometry (degrees), plus axial pitch.
+
+    Uses the length of the first volume B-scan line (start/end, in degrees)
+    times MM_PER_DEGREE -- an assumption, so the filename is preferred when it
+    has a scale.
+    """
+    import eyepy.io.he.e2e_reader as he
+
+    with he.HeE2eReader(str(e2e_path)) as reader:
+        series = [s for s in reader.series if s.n_bscans > 1][0]
+        meta = series.get_bscan_meta()[0]
+        length_deg = float(np.hypot(meta["end_x"] - meta["start_x"], meta["end_y"] - meta["start_y"]))
+    lateral = length_deg * MM_PER_DEGREE * 1000.0 / max(1, int(image_width))
+    if not np.isfinite(lateral) or lateral <= 0:
+        raise ValueError("The E2E file has no usable B-scan length.")
+    return float(lateral), AXIAL_PIXEL_UM
+
+
+def pixel_scale(e2e_path: str | Path, image_width: int) -> tuple[tuple[float, float], str]:
+    """(lateral, axial) µm per pixel and its source: the filename, else the E2E geometry."""
+    try:
+        return filename_pixel_scale(e2e_path, image_width), "filename"
+    except (ValueError, ImportError, OSError):
+        return e2e_pixel_scale(e2e_path, image_width), f"E2E scan length at {MM_PER_DEGREE} mm/deg"
+
+
 def load_retinal_boundaries(
     e2e_path: str | Path, data: np.ndarray, volume_dir: str | Path,
     pixel_um: tuple[float, float],
