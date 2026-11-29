@@ -17,8 +17,8 @@ Strategy
   4.  For each flagged column: slide the profile over a small depth window,
       score it with the classifier, pick the depth that maximises the vessel
       probability → vessel y-position.
-  5.  Generate per-B-scan binary masks (Y × X), same format as the existing
-      retinal_vessel_segmentation masks, and save QC overlays.
+  5.  Save QC overlays.  Per-B-scan binary masks (Y × X) are not saved;
+      depth_to_masks(vessel_depth_map, Y) rebuilds them on demand.
 
 Outputs  (<out_dir>/axial_vessel_detection/)
 --------------------------------------------
@@ -26,7 +26,6 @@ Outputs  (<out_dir>/axial_vessel_detection/)
   profiles_nonvessel.npy      (N_nonvessel, WINDOW_PX)
   model_feature_importance.npy (WINDOW_PX,)           — per-depth importance
   vessel_depth_map.npy        (Z, X) float32          — predicted vessel y-pos (NaN where no vessel)
-  bscan_XXXX_vessel_mask.npy  (Y, X) uint8            — per-B-scan binary mask
   profile_analysis.png        — average profiles + feature importance
   qc_bscans.png               — sample B-scans with detected vessel positions
 """
@@ -551,9 +550,7 @@ def filter_depth_below_ilm(depth_map: np.ndarray, ilm: np.ndarray) -> np.ndarray
 
 def run(e2e_path: Path, out_dir: Path) -> None:
     det_dir = _od(out_dir, "axial_vessel_detection")
-    mask_dir = _od(out_dir, "retinal_vessel_segmentation_ml")
     det_dir.mkdir(parents=True, exist_ok=True)
-    mask_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Load ─────────────────────────────────────────────────────────────────
     print("Loading data …")
@@ -613,14 +610,8 @@ def run(e2e_path: Path, out_dir: Path) -> None:
     valid = np.isfinite(depth_map).sum()
     print(f"  Valid vessel depth estimates after filtering: {valid}")
 
-    # ── Generate per-B-scan masks ────────────────────────────────────────────
-    print("Generating per-B-scan masks …")
-    masks = depth_to_masks(depth_map, Y)
-    for z, mask in masks.items():
-        if mask.any():
-            p = mask_dir / f"bscan_{z:04d}_vessel_mask.npy"
-            np.save(p, mask)
-    print(f"  Saved {sum(m.any() for m in masks.values())} non-empty masks → {mask_dir}")
+    # Per-B-scan masks are no longer saved (2026-10-16): nothing read them,
+    # and depth_to_masks(vessel_depth_map, Y) rebuilds them when needed.
 
     # ── QC overlays ──────────────────────────────────────────────────────────
     print("Saving QC B-scan overlays …")

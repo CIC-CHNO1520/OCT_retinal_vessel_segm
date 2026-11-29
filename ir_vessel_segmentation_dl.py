@@ -519,10 +519,28 @@ def predict_fullimage(model: UNet, ir: np.ndarray, out_ch: int = 1) -> np.ndarra
     return probs[1] + probs[2]
 
 
-def build_scan_footprint(vol: ep.EyeVolume, ir_shape: tuple) -> np.ndarray:
+def enface_localizer_transform(Z: int, X: int, ir_h: int, ir_w: int) -> np.ndarray:
+    """OCT -> localizer transform for MorphOCT3D's reconstructed OCT en face.
+
+    Same convention as vol.localizer_transform: maps [x, (Z-1) - z, 1] to
+    [col, row, 1].  The en face is the (Z, X) projection with B-scan z on row z,
+    stretched along the B-scans to a square (enface_to_localizer), so it shares
+    nothing with the acquired IR's geometry.  Using the e2e transform on it put
+    the mask at native-IR coordinates — on a 768 px en face of a 1536 px IR,
+    one quarter of the mask, in the wrong place.
+    """
+    sx = (ir_w - 1) / max(X - 1, 1)
+    sy = (ir_h - 1) / max(Z - 1, 1)
+    return np.array([[sx, 0.0, 0.0],
+                     [0.0, -sy, float(ir_h - 1)],
+                     [0.0, 0.0, 1.0]])
+
+
+def build_scan_footprint(vol: ep.EyeVolume, ir_shape: tuple,
+                         T: "np.ndarray | None" = None) -> np.ndarray:
     Z, _Y, X = vol.data.shape
     ir_h, ir_w = ir_shape
-    T = vol.localizer_transform.params
+    T = vol.localizer_transform.params if T is None else T
     footprint = np.zeros((ir_h, ir_w), dtype=bool)
     ax = np.arange(X, dtype=float); bz = np.arange(Z, dtype=float)
     xx, zz = np.meshgrid(ax, bz)
@@ -536,10 +554,11 @@ def build_scan_footprint(vol: ep.EyeVolume, ir_shape: tuple) -> np.ndarray:
     return dilation(footprint, disk(4))
 
 
-def build_lateral_map(vol: ep.EyeVolume, vessel_mask: np.ndarray) -> np.ndarray:
+def build_lateral_map(vol: ep.EyeVolume, vessel_mask: np.ndarray,
+                      T: "np.ndarray | None" = None) -> np.ndarray:
     Z, _Y, X = vol.data.shape
     ir_h, ir_w = vessel_mask.shape
-    T = vol.localizer_transform.params
+    T = vol.localizer_transform.params if T is None else T
     ax = np.arange(X, dtype=float); bz = np.arange(Z, dtype=float)
     xx, zz = np.meshgrid(ax, bz)
     # localizer_transform z-axis is reversed relative to vol.data z-index
@@ -610,8 +629,12 @@ def run(e2e_path: Path, out_dir: Path, model_path: Path | None = None) -> None:
     # inverted it returns the vessel network (20%, on the brighter pixels).
     ir_for_model = (1.0 - ir) if _from_enface else ir
 
+    # Where each A-scan lands on the map that is actually being segmented.
+    T_loc = (enface_localizer_transform(Z, X, *ir.shape) if _from_enface
+             else vol.localizer_transform.params)
+
     print("Building scan footprint …")
-    footprint = build_scan_footprint(vol, ir.shape)
+    footprint = build_scan_footprint(vol, ir.shape, T_loc)
 
     print("Loading U-Net …")
     # MorphOCT3D resolves the checkpoint itself (Weights/, an environment
@@ -643,7 +666,7 @@ def run(e2e_path: Path, out_dir: Path, model_path: Path | None = None) -> None:
     print(f"  Vessel pixels: {vessel_px} / {mask.size} ({100*vessel_px/mask.size:.1f}%)")
 
     print("Building lateral map …")
-    lateral_map = build_lateral_map(vol, mask)
+    lateral_map = build_lateral_map(vol, mask, T_loc)
     flagged = lateral_map.sum()
     print(f"  Flagged A-scan positions: {flagged} / {Z*X} ({100*flagged/(Z*X):.1f}%)")
 
@@ -652,7 +675,7 @@ def run(e2e_path: Path, out_dir: Path, model_path: Path | None = None) -> None:
     np.save(seg_dir / "ir_vessel_mask.npy",        mask.astype(np.uint8))
     np.save(seg_dir / "vessel_lateral_map.npy",    lateral_map.astype(np.uint8))
     # Save transform so the thickness-map code can re-project at IR native resolution
-    np.save(seg_dir / "localizer_transform.npy",   vol.localizer_transform.params)
+    np.save(seg_dir / "localizer_transform.npy",   T_loc)
     np.save(seg_dir / "volume_nzx.npy",            np.array([Z, X], dtype=np.int32))
     # Save normalised IR so reapply_ir_threshold can rebuild the overlay without out_dir
     np.save(seg_dir / "ir_image_norm.npy",         ir.astype(np.float32))
@@ -668,7 +691,7 @@ def run(e2e_path: Path, out_dir: Path, model_path: Path | None = None) -> None:
     ov = np.zeros((*ir.shape, 4))
     ov[mask, 0] = 0.0; ov[mask, 1] = 0.86; ov[mask, 2] = 1.0; ov[mask, 3] = 0.5
     axes[2].imshow(ir, cmap="gray"); axes[2].imshow(ov)
-    T = vol.localizer_transform.params
+    T = T_loc
     for z in range(0, Z, max(1, Z // 12)):
         zt = Z - 1 - z
         pts = T @ np.array([[0, X-1], [zt, zt], [1, 1]], dtype=float)
@@ -687,12 +710,18 @@ def reapply_ir_threshold(
     threshold: float,
     min_size: int = MIN_VESSEL_AREA,
     manual_override: "np.ndarray | None" = None,
+    threshold_map: "np.ndarray | None" = None,
+    continuity: bool = False,
 ) -> None:
     """Re-threshold the saved IR vessel probability map and overwrite the mask files.
 
     Reads ir_vessel_prob.npy, applies *threshold* + size filter, then optionally
     applies *manual_override* (int8 array: +1=force vessel, -1=force background, 0=auto),
     and rebuilds ir_vessel_mask.npy and vessel_lateral_map.npy in place.
+    *continuity* applies the vessel continuity prior to the probability first.
+    *threshold_map* (float, same shape as the probability map) replaces the
+    single *threshold* pixel by pixel — used for the local ROI thresholds drawn
+    in the threshold GUI.
     Requires localizer_transform.npy and volume_nzx.npy (saved by run()).
     """
     seg_dir = Path(seg_dir)
@@ -703,7 +732,15 @@ def reapply_ir_threshold(
     Z, X      = int(nzx[0]), int(nzx[1])
     ir_h, ir_w = prob.shape
 
-    mask = prob > threshold
+    if continuity:
+        # Vessels are continuous: bridge short gaps between strong pixels
+        # (conservative DL preset, see vessel_continuity.DL_PRESET).
+        from vessel_continuity import DL_PRESET, continuity_boost
+        prob = continuity_boost(prob, **DL_PRESET)
+    if threshold_map is not None and threshold_map.shape == prob.shape:
+        mask = prob > threshold_map
+    else:
+        mask = prob > threshold
     if CLOSING_RADIUS > 0:
         mask = closing(mask, disk(CLOSING_RADIUS))
     if min_size > 0:
